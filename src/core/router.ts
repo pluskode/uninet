@@ -41,6 +41,17 @@ function splitPath(path: string): string[] {
   return s.split(SLASH).filter(Boolean);
 }
 
+/** Extract next path segment without allocating array. Returns [segment, nextStart]. */
+function nextSegment(path: string, start: number): [string, number] {
+  const len = path.length;
+  let i = start;
+  if (i < len && path.charCodeAt(i) === 47) i++;
+  if (i >= len) return ["", len];
+  const slash = path.indexOf(SLASH, i);
+  const seg = slash === -1 ? path.slice(i) : path.slice(i, slash);
+  return [seg, slash === -1 ? len : slash];
+}
+
 export class Router {
   private roots: Map<string, TrieNode> = new Map();
 
@@ -103,11 +114,10 @@ export class Router {
   }
 
   match(method: string, path: string): { route: Route; params: Record<string, string> } | null {
-    const segments = splitPath(path);
     const root = this.roots.get(method) ?? this.roots.get("*");
     if (!root) return null;
     const params: Record<string, string> = {};
-    const found = this.walk(root, segments, 0, params);
+    const found = this.walkPath(root, path, 0, params);
     return found ? { route: found, params } : null;
   }
 
@@ -118,24 +128,23 @@ export class Router {
     return { handlers: result.route.handlers, params: result.params, namespace: result.route.namespace };
   }
 
-  private walk(
+  /** Walk path string directly without allocating segments array (hot path). */
+  private walkPath(
     node: TrieNode,
-    segments: string[],
-    i: number,
+    path: string,
+    start: number,
     params: Record<string, string>
   ): Route | null {
-    if (i === segments.length) {
-      return node.route ?? null;
-    }
-    const seg = segments[i];
+    const [seg, nextStart] = nextSegment(path, start);
+    if (seg === "") return node.route ?? null;
     const nextStatic = node.static?.get(seg);
     if (nextStatic) {
-      const r = this.walk(nextStatic, segments, i + 1, params);
+      const r = this.walkPath(nextStatic, path, nextStart, params);
       if (r) return r;
     }
     if (node.param) {
       params[node.param.name] = seg;
-      const r = this.walk(node.param.node, segments, i + 1, params);
+      const r = this.walkPath(node.param.node, path, nextStart, params);
       if (r) return r;
       delete params[node.param.name];
     }

@@ -1,6 +1,5 @@
 /**
- * Test client for in-process requests. Use with app.server.
- * Requires optional dependency: npm install supertest @types/supertest
+ * Test client placeholder. uninet uses uWS only; for integration tests, hit the listening server over HTTP.
  */
 
 import type { App } from "../types.js";
@@ -20,17 +19,7 @@ export interface TestRequest {
   then<T>(onFulfilled: (res: { status: number; body: unknown }) => T | Promise<T>): Promise<T>;
 }
 
-/**
- * Create a supertest-style test client for the app.
- * Requires: npm install supertest (optional peer)
- */
-export async function createTestClient(app: App): Promise<TestClient> {
-  const server = app.server;
-  if (!server) throw new Error("uninet: createTestClient requires app.server. Ensure app has been created with createServer().");
-  try {
-    const { default: supertest } = await import("supertest");
-    return supertest(server as import("node:http").Server);
-  } catch {
-    throw new Error("uninet: createTestClient requires optional dependency 'supertest'. Install with: npm install supertest");
-  }
+/** uninet uses uWS only; no in-process Node server. Use HTTP requests to the listening server for integration tests. */
+export function createTestClient(_app: App): Promise<TestClient> {
+  return Promise.reject(new Error("uninet: createTestClient is not available (uWS only). Use HTTP requests to the listening server for integration tests."));
 }

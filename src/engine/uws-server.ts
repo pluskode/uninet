@@ -1,7 +1,10 @@
 /**
  * uWS-backed server using local uws-core (no external dependency).
- * Same App API; engine switch is under the hood.
  */
+
+/** Pre-allocated response bodies to avoid JSON.stringify on hot path */
+const NOT_FOUND_BODY = Buffer.from('{"message":"Not Found","statusCode":404}', "utf8");
+const PAYLOAD_TOO_LARGE_BODY = Buffer.from('{"message":"Payload Too Large","statusCode":413}', "utf8");
 
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -13,6 +16,8 @@ import { createRequestContextFromUws, createResponseContextFromUws, parseBody } 
 import { createSseStream } from "../sse/sse.js";
 import type { WsNamespace } from "../types.js";
 import type { WsNamespaceInternal } from "../ws/ws-namespace.js";
+import type { HandleRpc } from "../ws/ws-server.js";
+import type { RpcPayload } from "../ws/ws-rpc.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -41,6 +46,7 @@ export interface UwsServerOptions {
   maxBodySize?: number;
   pingInterval: number;
   recoveryBufferSize: number;
+  handleRpc?: HandleRpc;
 }
 
 export interface UwsApp {
@@ -49,7 +55,7 @@ export interface UwsApp {
 }
 
 export function createUwsServer(options: UwsServerOptions): UwsApp {
-  const { port, host, router, middlewares, wsNamespaces, maxBodySize } = options;
+  const { port, host, router, middlewares, wsNamespaces, maxBodySize, handleRpc } = options;
 
   const uws = loadUws() as { App: () => UwsAppImpl };
   let uwsApp = uws.App();
@@ -160,7 +166,20 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
         if (str === "\u0001pong") return;
 
         try {
-          const p = JSON.parse(str) as { type?: string; ackId?: string; lastEventId?: string; data?: unknown };
+          const p = JSON.parse(str) as {
+            type?: string;
+            ackId?: string;
+            lastEventId?: string;
+            data?: unknown;
+            requestId?: string;
+            method?: string;
+            path?: string;
+            query?: Record<string, string | string[]>;
+            headers?: Record<string, string>;
+            body?: unknown;
+            package?: string;
+            version?: string;
+          };
           if (p.type === "_ack") {
             (namespace as WsNamespaceInternal)._deliverAck(p.ackId!, p.data);
             return;
@@ -170,6 +189,41 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
             for (const e of events) {
               ws.send(JSON.stringify(e));
             }
+            return;
+          }
+          if (p.type === "__rpc" && handleRpc && p.requestId != null) {
+            const payload: RpcPayload = {
+              requestId: p.requestId,
+              method: p.method ?? "GET",
+              path: p.path ?? "/",
+              query: p.query,
+              headers: p.headers,
+              body: p.body,
+              package: p.package,
+              version: p.version,
+            };
+            Promise.resolve(handleRpc(payload))
+              .then((result) => {
+                ws.send(
+                  JSON.stringify({
+                    type: "__rpc_response",
+                    requestId: payload.requestId,
+                    status: result.status,
+                    headers: result.headers,
+                    body: result.body,
+                  })
+                );
+              })
+              .catch((err) => {
+                ws.send(
+                  JSON.stringify({
+                    type: "__rpc_response",
+                    requestId: payload.requestId,
+                    status: 500,
+                    body: { message: err instanceof Error ? err.message : "Internal Server Error", statusCode: 500 },
+                  })
+                );
+              });
             return;
           }
         } catch {
@@ -191,15 +245,24 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
   // HTTP handler - extract from req synchronously (uWS invalidates req after return)
   uwsApp = uwsApp.any("/*", (res: UwsRes, req: UwsReq) => {
     const url = req.getUrl() || "/";
-    const pathOnly = url.includes("?") ? url.slice(0, url.indexOf("?")) : url;
+    const qIdx = url.indexOf("?");
+    const pathOnly = qIdx === -1 ? url : url.slice(0, qIdx);
+    const search = qIdx === -1 ? "" : url.slice(qIdx);
     const method = (req.getMethod() || "GET").toUpperCase();
     const contentType = req.getHeader("content-type") ?? "";
     const contentLength = req.getHeader("content-length");
 
     res.onAborted(() => {});
 
-    if (method === "OPTIONS" && middlewares.length > 0) {
-      const reqCtx = createRequestContextFromUws(req, pathOnly, {});
+    if (method === "OPTIONS") {
+      if (middlewares.length === 0) {
+        res.cork(() => {
+          res.writeStatus("204 No Content");
+          res.end();
+        });
+        return;
+      }
+      const reqCtx = createRequestContextFromUws(req, pathOnly, {}, search, method);
       const resCtx = createResponseContextFromUws(res);
       const final = () => {
         if (!(resCtx.raw as { headersSent?: boolean }).headersSent) {
@@ -218,7 +281,7 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
       res.cork(() => {
         res.writeStatus("404 Not Found");
         res.writeHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ message: "Not Found", statusCode: 404 }));
+        res.end(NOT_FOUND_BODY);
       });
       return;
     }
@@ -226,7 +289,7 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
     const { route, params } = match;
 
     if (route.kind === "sse") {
-      const reqCtx = createRequestContextFromUws(req, pathOnly, params);
+      const reqCtx = createRequestContextFromUws(req, pathOnly, params, search, method);
       const resCtx = createResponseContextFromUws(res);
       res.writeStatus("200 OK");
       res.writeHeader("Content-Type", "text/event-stream");
@@ -241,7 +304,7 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
     }
 
     if (route.kind === "http") {
-      const reqCtx = createRequestContextFromUws(req, pathOnly, params);
+      const reqCtx = createRequestContextFromUws(req, pathOnly, params, search, method);
       const resCtx = createResponseContextFromUws(res);
       const handler = route.handler;
       const streamBody = route.streamBody === true;
@@ -296,7 +359,7 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
           res.cork(() => {
             res.writeStatus("413 Payload Too Large");
             res.writeHeader("Content-Type", "application/json");
-            res.end(JSON.stringify({ message: "Payload Too Large", statusCode: 413 }));
+            res.end(PAYLOAD_TOO_LARGE_BODY);
           });
           return;
         }
@@ -315,10 +378,12 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
 
       const chunks: Buffer[] = [];
       res.onData((chunk: ArrayBuffer, isLast: boolean) => {
-        chunks.push(Buffer.from(chunk));
-        if (isLast) {
-          runHandler(Buffer.concat(chunks));
+        if (isLast && chunks.length === 0) {
+          runHandler(Buffer.from(chunk));
+          return;
         }
+        chunks.push(Buffer.from(chunk));
+        if (isLast) runHandler(Buffer.concat(chunks));
       });
     }
   });

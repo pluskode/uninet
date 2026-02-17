@@ -43,14 +43,14 @@ function parseBody(buffer: Buffer, contentType: string): unknown {
   }
   if (ct.includes("application/x-www-form-urlencoded")) {
     const str = buffer.toString("utf8");
-    const out: Record<string, string> = {};
+    const out: Record<string, string | string[]> = {};
     for (const part of str.split("&")) {
       const eq = part.indexOf("=");
       const k = decodeURIComponent(part.slice(0, eq).replace(/\+/g, " "));
       const v = eq === -1 ? "" : decodeURIComponent(part.slice(eq + 1).replace(/\+/g, " "));
       if (out[k] === undefined) out[k] = v;
-      else if (Array.isArray(out[k])) (out[k] as string[]).push(v);
-      else out[k] = [out[k] as string, v];
+      else if (Array.isArray(out[k])) out[k].push(v);
+      else out[k] = [out[k], v];
     }
     return out;
   }
@@ -76,35 +76,31 @@ export interface UwsHttpResponse {
   onWritable?(handler: (offset: number) => boolean): UwsHttpResponse;
 }
 
-/** Lazy request context for uWS: headers and query on first access. */
+/** Request context for uWS: snap all request data synchronously (uWS invalidates req after await). */
 export function createRequestContextFromUws(
   req: UwsHttpRequest,
   pathOnly: string,
-  params: Record<string, string>
+  params: Record<string, string>,
+  searchOverride?: string,
+  methodOverride?: string
 ): RequestContext {
-  const url = req.getUrl() || "/";
-  const search = url.includes(QUERY_SEP) ? url.slice(url.indexOf(QUERY_SEP)) : "";
-  let _headers: Record<string, string> | null = null;
-  let _query: import("../types.js").QueryRecord | null = null;
+  const search = searchOverride ?? (() => {
+    const u = req.getUrl() || "/";
+    return u.includes(QUERY_SEP) ? u.slice(u.indexOf(QUERY_SEP)) : "";
+  })();
+  const url = pathOnly + search;
+  const method = methodOverride ?? (req.getMethod() || "GET").toUpperCase();
+  const headers: Record<string, string> = {};
+  req.forEach((k, v) => {
+    headers[k.toLowerCase()] = v;
+  });
+  const query = parseQuery(search);
   return {
-    get method() {
-      return (req.getMethod() || "GET").toUpperCase();
-    },
+    method,
     url,
     path: pathOnly,
-    get headers() {
-      if (_headers === null) {
-        _headers = {};
-        req.forEach((k, v) => {
-          _headers![k.toLowerCase()] = v;
-        });
-      }
-      return _headers;
-    },
-    get query() {
-      if (_query === null) _query = parseQuery(search);
-      return _query;
-    },
+    headers,
+    query,
     params,
     body: undefined,
     raw: req as unknown as import("node:http").IncomingMessage,
@@ -146,7 +142,7 @@ export function createResponseContextFromUws(res: UwsHttpResponse): ResponseCont
       if (headersSent) return;
       headersSent = true;
       res.cork(() => {
-        res.writeStatus(`${statusCode} ${statusText(statusCode)}`);
+        res.writeStatus(statusLine(statusCode));
         res.writeHeader("Content-Type", "application/json; charset=utf-8");
         res.end(JSON.stringify(data));
         emitFinish();
@@ -157,7 +153,7 @@ export function createResponseContextFromUws(res: UwsHttpResponse): ResponseCont
       headersSent = true;
       const buf = typeof body === "string" ? Buffer.from(body, "utf8") : body;
       res.cork(() => {
-        res.writeStatus(`${statusCode} ${statusText(statusCode)}`);
+        res.writeStatus(statusLine(statusCode));
         res.writeHeader("Content-Type", contentType);
         res.end(buf);
         emitFinish();
@@ -167,7 +163,7 @@ export function createResponseContextFromUws(res: UwsHttpResponse): ResponseCont
       if (headersSent) return;
       headersSent = true;
       res.cork(() => {
-        res.writeStatus(`${statusCode} ${statusText(statusCode)}`);
+        res.writeStatus(statusLine(statusCode));
         res.writeHeader("Content-Type", "text/plain; charset=utf-8");
         res.end(data);
         emitFinish();
@@ -177,7 +173,7 @@ export function createResponseContextFromUws(res: UwsHttpResponse): ResponseCont
       if (headersSent) return resCtx;
       headersSent = true;
       res.cork(() => {
-        res.writeStatus(`${code} ${statusText(code)}`);
+        res.writeStatus(statusLine(code));
         res.writeHeader("Location", url);
         res.end();
         emitFinish();
@@ -189,7 +185,7 @@ export function createResponseContextFromUws(res: UwsHttpResponse): ResponseCont
       if (headersSent) return;
       headersSent = true;
       res.cork(() => {
-        res.writeStatus(`${payload.statusCode} ${statusText(payload.statusCode)}`);
+        res.writeStatus(statusLine(payload.statusCode));
         res.writeHeader("Content-Type", "application/json; charset=utf-8");
         res.end(JSON.stringify(payload));
         emitFinish();
@@ -199,14 +195,14 @@ export function createResponseContextFromUws(res: UwsHttpResponse): ResponseCont
       if (headersSent) return;
       headersSent = true;
       res.cork(() => {
-        res.writeStatus(`${statusCode} ${statusText(statusCode)}`);
+        res.writeStatus(statusLine(statusCode));
         res.end();
         emitFinish();
       });
     },
     async stream(iterable: AsyncIterable<string | Buffer>) {
       if (headersSent) return;
-      res.writeStatus(`${statusCode} ${statusText(statusCode)}`);
+      res.writeStatus(statusLine(statusCode));
       res.writeHeader("Transfer-Encoding", "chunked");
       res.writeHeader("Content-Type", "text/plain; charset=utf-8");
       headersSent = true;
@@ -253,20 +249,28 @@ export function createResponseContextFromUws(res: UwsHttpResponse): ResponseCont
   return resCtx;
 }
 
-function statusText(code: number): string {
-  const map: Record<number, string> = {
-    200: "OK",
-    201: "Created",
-    204: "No Content",
-    400: "Bad Request",
-    401: "Unauthorized",
-    403: "Forbidden",
-    404: "Not Found",
-    408: "Request Timeout",
-    413: "Payload Too Large",
-    500: "Internal Server Error",
-  };
-  return map[code] ?? "OK";
+const STATUS_TEXT: Record<number, string> = {
+  200: "OK",
+  201: "Created",
+  204: "No Content",
+  400: "Bad Request",
+  401: "Unauthorized",
+  403: "Forbidden",
+  404: "Not Found",
+  408: "Request Timeout",
+  413: "Payload Too Large",
+  500: "Internal Server Error",
+};
+
+const STATUS_LINE_200 = "200 OK";
+const STATUS_LINE_201 = "201 Created";
+const STATUS_LINE_204 = "204 No Content";
+
+function statusLine(code: number): string {
+  if (code === 200) return STATUS_LINE_200;
+  if (code === 201) return STATUS_LINE_201;
+  if (code === 204) return STATUS_LINE_204;
+  return `${code} ${STATUS_TEXT[code] ?? "OK"}`;
 }
 
 export { parseBody };

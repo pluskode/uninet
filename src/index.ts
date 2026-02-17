@@ -14,7 +14,7 @@ export {
   formatError,
 } from "./core/errors.js";
 export { createSseStream } from "./sse/sse.js";
-export { createWsServer, createWsNamespace } from "./ws/ws-server.js";
+export { createWsNamespace } from "./ws/ws-server.js";
 export { bodyParser } from "./core/body-parser.js";
 export { cookieParser } from "./core/cookie-parser.js";
 export { cors, type CorsOptions } from "./core/cors.js";
@@ -32,9 +32,11 @@ export { createStatic, type StaticFilesOptions } from "./core/static-files.js";
 export { compress, type CompressOptions } from "./core/compress.js";
 export { getStickyKey } from "./core/sticky.js";
 export { structuredLog, type StructuredLogOptions, type StructuredLogPayload } from "./core/structured-log.js";
-export { defaultTransport } from "./core/transport.js";
 export { createTestClient } from "./core/test-client.js";
 export { streamToFile } from "./core/stream-to-file.js";
+export { createLogoutHandler, type CreateLogoutHandlerOptions } from "./core/logout-handler.js";
+export { io, DEFAULT_IO_PATH, setDefaultNamespace, fireConnection, dispatchMessage, fireDisconnect } from "./io/io.js";
+export type { IoAPI, IoSocket, ReqWithSocketId } from "./io/io.js";
 
 export type {
   RequestContext,
@@ -62,6 +64,4 @@ export type {
   QueryRecord,
   ParamsRecord,
   RouterListRoutes,
-  Transport,
-  HttpServerLike,
 } from "./types.js";

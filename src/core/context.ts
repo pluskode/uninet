@@ -47,16 +47,20 @@ function headersToRecord(raw: IncomingMessage["headers"]): Record<string, string
 export function createRequestContext(
   raw: IncomingMessage,
   pathOnly: string,
-  params: Record<string, string> = {}
+  params: Record<string, string> = {},
+  searchOverride?: string,
+  methodOverride?: string
 ): RequestContext {
-  const url = raw.url ?? "/";
-  const search = url.includes(QUERY_SEP) ? url.slice(url.indexOf(QUERY_SEP)) : "";
+  const search = searchOverride ?? (() => {
+    const u = raw.url ?? "/";
+    return u.includes(QUERY_SEP) ? u.slice(u.indexOf(QUERY_SEP)) : "";
+  })();
+  const url = pathOnly + search;
+  const method = methodOverride ?? (raw.method ?? "GET").toUpperCase();
   let _headers: Record<string, string> | null = null;
   let _query: QueryRecord | null = null;
   return {
-    get method() {
-      return (raw.method ?? "GET").toUpperCase();
-    },
+    method,
     url,
     path: pathOnly,
     get headers() {

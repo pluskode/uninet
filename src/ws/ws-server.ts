@@ -1,12 +1,14 @@
 /**
  * WebSocket server: optional adapter using 'ws' when ws: true.
  * Socket.IO-style: namespace (io), broadcast, to(socketId|room).emit(), socket.join/leave.
+ * Handles __rpc (socket-first API) when handleRpc is provided.
  */
 
 import type { IncomingMessage } from "node:http";
 import type { WsHandlers, WsSocket, WsSocketExtended } from "../types.js";
 import { createRequestContext } from "../core/context.js";
 import { createWsNamespace, type WsNamespaceInternal } from "./ws-namespace.js";
+import type { RpcPayload, RpcResult } from "./ws-rpc.js";
 
 interface WebSocketLike {
   on(event: string, fn: (...args: unknown[]) => void): void;
@@ -38,6 +40,8 @@ function serializeEvent(event: string, data?: unknown): string {
   return JSON.stringify({ type: event, data });
 }
 
+export type HandleRpc = (payload: RpcPayload) => Promise<RpcResult>;
+
 export async function createWsServer(
   server: import("node:http").Server,
   pathMatch: (path: string) => {
@@ -45,10 +49,16 @@ export async function createWsServer(
     params: Record<string, string>;
     namespace: import("../types.js").WsNamespace;
   } | null,
-  options?: { pingInterval?: number; perMessageDeflate?: boolean }
+  options?: {
+    pingInterval?: number;
+    perMessageDeflate?: boolean;
+    /** When set, __rpc messages are handled (socket-first API); response sent as __rpc_response */
+    handleRpc?: HandleRpc;
+  }
 ): Promise<void> {
   const pingInterval = options?.pingInterval ?? 0;
   const perMessageDeflate = options?.perMessageDeflate ?? false;
+  const handleRpc = options?.handleRpc;
   const ws = await loadWs();
   const { WebSocketServer } = ws as {
     WebSocketServer: new (o: object) => {
@@ -140,7 +150,20 @@ export async function createWsServer(
           return;
         }
         try {
-          const p = JSON.parse(str) as { type?: string; ackId?: string; data?: unknown; lastEventId?: string };
+          const p = JSON.parse(str) as {
+            type?: string;
+            ackId?: string;
+            data?: unknown;
+            lastEventId?: string;
+            requestId?: string;
+            method?: string;
+            path?: string;
+            query?: Record<string, string | string[]>;
+            headers?: Record<string, string>;
+            body?: unknown;
+            package?: string;
+            version?: string;
+          };
           if (p.type === "_ack") {
             ns._deliverAck(p.ackId!, p.data);
             return;
@@ -154,6 +177,49 @@ export async function createWsServer(
                 break;
               }
             }
+            return;
+          }
+          if (p.type === "__rpc" && handleRpc && p.requestId != null) {
+            const payload: RpcPayload = {
+              requestId: p.requestId,
+              method: p.method ?? "GET",
+              path: p.path ?? "/",
+              query: p.query,
+              headers: p.headers,
+              body: p.body,
+              package: p.package,
+              version: p.version,
+            };
+            Promise.resolve(handleRpc(payload))
+              .then((result) => {
+                try {
+                  rawWs.send(
+                    JSON.stringify({
+                      type: "__rpc_response",
+                      requestId: payload.requestId,
+                      status: result.status,
+                      headers: result.headers,
+                      body: result.body,
+                    })
+                  );
+                } catch {
+                  // socket may be closed
+                }
+              })
+              .catch((err) => {
+                try {
+                  rawWs.send(
+                    JSON.stringify({
+                      type: "__rpc_response",
+                      requestId: payload.requestId,
+                      status: 500,
+                      body: { message: err instanceof Error ? err.message : "Internal Server Error", statusCode: 500 },
+                    })
+                  );
+                } catch {
+                  // ignore
+                }
+              });
             return;
           }
         } catch {

@@ -100,7 +100,7 @@ await app.listen();
 ### HTTP handler
 
 - **RequestContext**: `method`, `url`, `path`, `headers`, `query`, `params`, `body`, `cookies` (with cookieParser), `raw` (IncomingMessage).
-- **ResponseContext**: `status(code)`, `setHeader(name, value)`, `json(data)`, `sendPrepared(body, contentType?)`, `text(data)`, `redirect(url)`, `cookie(name, value, options?)`, `clearCookie(name)`, `error(err)`, `end()`. Use `sendPrepared(Buffer.from('{"ok":1}', "utf8"))` for hot paths to skip `JSON.stringify`.
+- **ResponseContext**: `status(code)`, `setHeader(name, value)`, `json(data)`, `sendPrepared(body, contentType?)`, `text(data)`, `redirect(url)`, `cookie(name, value, options?)`, `clearCookie(name)`, `error(err)`, `end()`. For hot paths, prefer `res.sendPrepared(Buffer.from('{"ok":1}', "utf8"))` to skip `JSON.stringify` and avoid extra allocations.
 
 ### Middleware
 
@@ -154,7 +154,6 @@ cors → bodyParser → createUpload → auth → rateLimit → accessLog → se
 - **WS auth** — Reject WebSocket upgrade with 401 if auth fails: `app.ws('/chat', { auth: (req) => validateToken(req), open(...), message(...) })`.
 - **wsCompression** — Enable WebSocket per-message deflate: `createServer({ ws: true, wsCompression: true })`.
 - **getStickyKey** — Sticky session key for load balancers: `getStickyKey(req, 'x-session-id')`; use with LB so same client hits same instance for WS.
-- **Web Push** — Use the **uninet-push** package for `sendPush` / `sendPushToMany`: `npm install uninet-push`. See `uninet-push` README in repo.
 - **Streaming response** — `res.stream(async function* () { yield chunk; })` (Transfer-Encoding: chunked).
 - **Request stream** — Use `streamBody: true` in route options so body is not read; use `req.bodyStream` (same as `req.raw`) for streaming uploads: `app.post('/upload', handler, { streamBody: true })`.
 - **Schema at route** — Validate body/query before handler: `app.post('/users', handler, { body: userSchema, query: paginationSchema })`. 400 with structured errors on failure.
@@ -336,6 +335,7 @@ All public types are exported from `uninet`: `RequestContext`, `ResponseContext`
 - Middleware runs in a single linear chain; no recursion.
 - SSE uses raw `ServerResponse.write`; no extra buffering.
 - Optional `ws` is lazy-loaded when the first upgrade is handled.
+- **Hot paths:** Use `res.sendPrepared(Buffer.from('{"ok":1}', "utf8"))` for static/semi-static JSON to skip `JSON.stringify`.
 
 ## License
 

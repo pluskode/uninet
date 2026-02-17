@@ -40,6 +40,8 @@ export interface RequestContext {
   bodyStream?: IncomingMessage;
   /** Context from middleware (auth userId, tenant, etc.). Populate in middleware, use in handler. */
   context?: Record<string, unknown>;
+  /** Current user's WebSocket socket id (set when same session has live WS; used by io.emit(req, ...)). */
+  socketId?: string;
   /** Raw Node.js IncomingMessage */
   raw: IncomingMessage;
 }
@@ -222,18 +224,6 @@ export type SseStreamFactory = (
   req: RequestContext
 ) => void | Promise<void>;
 
-/** Pluggable transport: same API surface as Node HTTP server for request/listen/close. */
-export interface HttpServerLike {
-  on(event: "request", handler: (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => void): void;
-  listen(port: number, host: string, callback?: () => void): void;
-  close(callback?: (err?: Error) => void): void;
-}
-
-/** Factory for pluggable HTTP transport (default: Node http; alternate: uWS/Bun adapter). */
-export interface Transport {
-  createServer(): HttpServerLike;
-}
-
 /** Server creation options */
 export interface CreateServerOptions {
   port?: number;
@@ -244,24 +234,26 @@ export interface CreateServerOptions {
   sse?: boolean;
   /** Request timeout in ms */
   timeout?: number;
-  /** Optional: pass existing Node HTTP server to attach to (embedded mode) */
-  server?: import("node:http").Server;
   /** Heartbeat ping interval in ms (0 = disabled) */
   pingInterval?: number;
   /** Connection state recovery: store last N event ids per socket for replay */
   recoveryBufferSize?: number;
-  /** HTTP engine: "uws" (default) or "node". uWS gives higher throughput; use "node" for compatibility. */
-  engine?: "node" | "uws";
   /** Enable WebSocket per-message deflate compression (default: false) */
   wsCompression?: boolean;
-  /** Use HTTP/2 (Node ALPN). When true or { key, cert }, uses http2.createServer/createSecureServer. WS not supported with HTTP/2. */
-  http2?: boolean | { key: string; cert: string };
-  /** Pluggable transport (default: Node HTTP). Use for alternate backends (e.g. uWS). */
-  transport?: Transport;
   /** Max request body size in bytes. Reject with 413 if Content-Length exceeds. Default: no limit. */
   maxBodySize?: number;
   /** Debug mode: log requests, slow request highlight. Dev only. */
   debug?: boolean;
+  /** CORS middleware: true = defaults, or options (origin, credentials, etc.). Applied first. */
+  cors?: boolean | Record<string, unknown>;
+  /** Body parser middleware (default: true). Set false to disable. */
+  bodyParser?: boolean;
+  /** Cookie parser middleware (default: true). Set false to disable, or string for signed cookie secret. */
+  cookieParser?: boolean | string;
+  /** Access log middleware: true = defaults, or options (format, ignorePaths, stream). */
+  accessLog?: boolean | Record<string, unknown>;
+  /** Security headers middleware: true = defaults, or options (hsts, frameOptions, etc.). */
+  securityHeaders?: boolean | Record<string, unknown>;
 }
 
 /** Options for app.ws() (e.g. adapter for distributed WS). */
@@ -296,8 +288,6 @@ export interface App {
   sse(path: string, streamFactory: SseStreamFactory): App;
   listen(): Promise<void>;
   close(): Promise<void>;
-  /** Underlying HTTP server (for embedding or getting address when port is 0); may be Node Server or pluggable HttpServerLike */
-  readonly server?: import("node:http").Server | HttpServerLike;
 }
 
 /* Client types (FetchOptions, FetchResponse, CreateWebSocketOptions, UninetClient, UninetClientOptions) live in uninet-client package. */

@@ -14,14 +14,12 @@ export function runMiddleware(
   let i = 0;
   const next = (): Promise<void> => {
     if (i >= middlewares.length) {
-      return Promise.resolve().then(final);
+      const f = final();
+      return f instanceof Promise ? f : Promise.resolve();
     }
     const mw = middlewares[i++];
     const result = mw(req, res, next);
-    if (result instanceof Promise) {
-      return result;
-    }
-    return Promise.resolve();
+    return result instanceof Promise ? result : Promise.resolve();
   };
   return next();
 }

@@ -1,12 +1,7 @@
 /**
- * Single createServer() entry: wraps Node http.createServer or optional uWS engine.
- * Upgrade handling for WS; stream handling for SSE; one request lifecycle.
+ * createServer: uWS-backed HTTP, WebSocket, SSE. Single engine.
  */
 
-import * as http from "node:http";
-import { createRequire } from "node:module";
-
-const require = createRequire(import.meta.url);
 import type {
   App,
   CreateServerOptions,
@@ -16,73 +11,24 @@ import type {
   SseStreamFactory,
 } from "../types.js";
 import { Router } from "./router.js";
-import { runMiddleware } from "./middleware.js";
-import { createRequestContext, createResponseContext } from "./context.js";
-import { createSseStream } from "../sse/sse.js";
-import { createWsServer, createWsNamespace } from "../ws/ws-server.js";
-import { createError } from "./errors.js";
-import { defaultTransport } from "./transport.js";
+import { cors } from "./cors.js";
+import { bodyParser } from "./body-parser.js";
+import { cookieParser } from "./cookie-parser.js";
+import { accessLog } from "./access-log.js";
+import { securityHeaders } from "./security-headers.js";
 import { createUpload } from "../upload/create-upload.js";
 import { createWsFileReceiver } from "../upload/ws-file-handler.js";
+import { createWsNamespace } from "../ws/ws-server.js";
+import { runRpcRequest } from "../ws/ws-rpc.js";
 import { createUwsServer } from "../engine/uws-server.js";
 import type { WsNamespace } from "../types.js";
-import type { IncomingMessage, ServerResponse } from "node:http";
-
-type ServerLike = http.Server | { on(event: string, handler: (...args: unknown[]) => void): void; listen(port: number, host: string, cb?: () => void): void; close(cb?: (err?: Error) => void): void };
-
-/** Static response bodies to avoid JSON.stringify + allocation on hot path */
-const NOT_FOUND_BODY = Buffer.from('{"message":"Not Found","statusCode":404}', "utf8");
-const PAYLOAD_TOO_LARGE_BODY = Buffer.from('{"message":"Payload Too Large","statusCode":413}', "utf8");
-const REQUEST_TIMEOUT_BODY = Buffer.from('{"message":"Request Timeout","statusCode":408,"code":"ETIMEDOUT"}', "utf8");
-
-const MAX_SINGLE_READ = 64 * 1024; // 64KB: use single buffer when Content-Length known and <= this
-
-function readBody(raw: IncomingMessage): Promise<Buffer> {
-  const cl = raw.headers["content-length"];
-  const len = cl ? parseInt(String(cl), 10) : NaN;
-  if (!isNaN(len) && len >= 0 && len <= MAX_SINGLE_READ) {
-    return new Promise((resolve, reject) => {
-      const buf = Buffer.allocUnsafe(len);
-      let offset = 0;
-      raw.on("data", (chunk: Buffer) => {
-        const toCopy = Math.min(chunk.length, len - offset);
-        if (toCopy > 0) chunk.copy(buf, offset, 0, toCopy);
-        offset += chunk.length;
-      });
-      raw.on("end", () => resolve(offset >= len ? buf : buf.subarray(0, offset)));
-      raw.on("error", reject);
-    });
-  }
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    raw.on("data", (chunk: Buffer) => chunks.push(chunk));
-    raw.on("end", () => resolve(Buffer.concat(chunks)));
-    raw.on("error", reject);
-  });
-}
-
-function parseBody(buffer: Buffer, contentType: string): unknown {
-  const ct = contentType.toLowerCase();
-  if (ct.includes("application/json")) {
-    try {
-      return JSON.parse(buffer.toString("utf8"));
-    } catch {
-      return undefined;
-    }
-  }
-  if (ct.includes("application/x-www-form-urlencoded")) {
-    const str = buffer.toString("utf8");
-    const out: Record<string, string> = {};
-    for (const part of str.split("&")) {
-      const eq = part.indexOf("=");
-      const k = decodeURIComponent(part.slice(0, eq).replace(/\+/g, " "));
-      const v = eq === -1 ? "" : decodeURIComponent(part.slice(eq + 1).replace(/\+/g, " "));
-      out[k] = v;
-    }
-    return out;
-  }
-  return buffer.length ? buffer.toString("utf8") : undefined;
-}
+import {
+  DEFAULT_IO_PATH,
+  setDefaultNamespace,
+  fireConnection,
+  dispatchMessage,
+  fireDisconnect,
+} from "../io/io.js";
 
 export function createServer(options: CreateServerOptions = {}): App {
   const port = options.port ?? 3000;
@@ -90,15 +36,8 @@ export function createServer(options: CreateServerOptions = {}): App {
   const timeout = options.timeout ?? 30_000;
   const maxBodySize = options.maxBodySize;
   const debug = options.debug === true;
-  const useHttp2 = Boolean(options.http2);
-  const wsEnabled = (options.ws ?? false) && !useHttp2;
+  const wsEnabled = options.ws ?? false;
   const pingInterval = options.pingInterval ?? 25_000;
-  /** Default engine is uws when no server/transport; set engine: "node" or pass server/transport for Node HTTP. */
-  const useUws =
-    options.engine !== "node" &&
-    !useHttp2 &&
-    options.server == null &&
-    options.transport == null;
 
   const middlewares: Middleware[] = [];
   if (debug) {
@@ -113,177 +52,55 @@ export function createServer(options: CreateServerOptions = {}): App {
       return next();
     });
   }
+  if (options.cors) middlewares.push(cors((options.cors === true ? {} : options.cors) as import("./cors.js").CorsOptions));
+  if (options.bodyParser !== false) middlewares.push(bodyParser());
+  if (options.cookieParser !== false) middlewares.push(cookieParser(typeof options.cookieParser === "string" ? options.cookieParser : undefined));
+  if (options.accessLog) middlewares.push(accessLog((options.accessLog === true ? {} : options.accessLog) as import("./access-log.js").AccessLogOptions));
+  if (options.securityHeaders) middlewares.push(securityHeaders((options.securityHeaders === true ? {} : options.securityHeaders) as import("./security-headers.js").SecurityHeadersOptions));
+
   const router = new Router();
   const wsNamespaces = new Map<string, WsNamespace>();
-  let httpServer: ServerLike | null = useUws ? null : (options.server ?? null);
-  const createdServer = !options.server && !useUws;
   let uwsApp: ReturnType<typeof createUwsServer> | null = null;
 
-  if (!useUws && !httpServer) {
-    if (useHttp2) {
-      const http2 = require("node:http2") as typeof import("node:http2");
-      httpServer =
-        typeof options.http2 === "object" && options.http2.key && options.http2.cert
-          ? http2.createSecureServer({ key: options.http2.key, cert: options.http2.cert })
-          : http2.createServer();
-    } else if (options.transport) {
-      httpServer = options.transport.createServer() as ServerLike;
-    } else {
-      httpServer = defaultTransport.createServer() as ServerLike;
-    }
-  }
-
-  const handleRequest = (req: IncomingMessage, res: ServerResponse) => {
-    const path = (req.url ?? "/").includes("?")
-      ? (req.url ?? "/").slice(0, (req.url ?? "/").indexOf("?"))
-      : req.url ?? "/";
-    const method = (req.method ?? "GET").toUpperCase();
-
-    if (method === "OPTIONS" && middlewares.length > 0) {
-      const reqCtx = createRequestContext(req, path, {});
-      const resCtx = createResponseContext(res);
-      const final = () => {
-        if (!res.headersSent) {
-          res.statusCode = 204;
-          res.end();
-        }
-      };
-      runMiddleware(middlewares, reqCtx, resCtx, final);
-      return;
-    }
-
-    const match = router.match(method, path);
-    if (!match) {
-      res.statusCode = 404;
-      res.setHeader("Content-Type", "application/json");
-      res.end(NOT_FOUND_BODY);
-      return;
-    }
-
-    const { route, params } = match;
-
-    if (route.kind === "sse") {
-      const reqCtx = createRequestContext(req, path, params);
-      const resCtx = createResponseContext(res);
-      const final = () => {
-        const stream = createSseStream(res);
-        Promise.resolve(route.streamFactory(stream, reqCtx)).catch((err) => {
-          resCtx.error(err);
-        });
-      };
-      runMiddleware(middlewares, reqCtx, resCtx, final);
-      return;
-    }
-
-    if (route.kind === "http") {
-      const reqCtx = createRequestContext(req, path, params);
-      const resCtx = createResponseContext(res);
-      const handler = route.handler;
-      const streamBody = route.streamBody === true;
-      const bodySchema = route.bodySchema;
-      const querySchema = route.querySchema;
-
-      if (timeout > 0) {
-        const t = setTimeout(() => {
-          if (!res.headersSent && resCtx.sendPrepared) {
-            resCtx.status(408);
-            resCtx.sendPrepared(REQUEST_TIMEOUT_BODY);
-          } else if (!res.headersSent) {
-            resCtx.error(createError(408, "Request Timeout", "ETIMEDOUT"));
-          }
-        }, timeout);
-        res.on("close", () => clearTimeout(t));
-      }
-
-      const final = async () => {
-        if (res.headersSent) return;
+  if (wsEnabled) {
+    const recoverySize = options.recoveryBufferSize ?? 100;
+    const defaultNs = createWsNamespace(DEFAULT_IO_PATH, recoverySize);
+    wsNamespaces.set(DEFAULT_IO_PATH, defaultNs);
+    setDefaultNamespace(defaultNs as import("../ws/ws-namespace.js").WsNamespaceInternal);
+    const nsInternal = defaultNs as import("../ws/ws-namespace.js").WsNamespaceInternal;
+    router.addWs(DEFAULT_IO_PATH, {
+      open(ws) {
+        fireConnection(ws);
+      },
+      message(ws, data) {
         try {
-          if (querySchema) {
-            try {
-              querySchema.parse(reqCtx.query);
-            } catch (e) {
-              const err = e as Error & { issues?: unknown[]; errors?: unknown[] };
-              const issues = err.issues ?? err.errors;
-              if (issues && Array.isArray(issues)) {
-                resCtx.status(400).json({ message: "Validation failed", errors: issues });
-              } else {
-                resCtx.status(400).json({
-                  message: err.message ?? "Validation failed",
-                  errors: [{ message: String(e) }],
-                });
-              }
-              return;
-            }
+          const str = typeof data === "string" ? data : data.toString();
+          const p = JSON.parse(str) as { type?: string; data?: unknown };
+          if (p.type && p.type !== "_ack" && p.type !== "_recover" && p.type !== "__rpc" && p.type !== "__rpc_response") {
+            dispatchMessage(ws, p.type, p.data);
           }
-          if (bodySchema && reqCtx.body !== undefined) {
-            try {
-              reqCtx.body = bodySchema.parse(reqCtx.body);
-            } catch (e) {
-              const err = e as Error & { issues?: unknown[]; errors?: unknown[] };
-              const issues = err.issues ?? err.errors;
-              if (issues && Array.isArray(issues)) {
-                resCtx.status(400).json({ message: "Validation failed", errors: issues });
-              } else {
-                resCtx.status(400).json({
-                  message: err.message ?? "Validation failed",
-                  errors: [{ message: String(e) }],
-                });
-              }
-              return;
-            }
-          }
-          await handler(reqCtx, resCtx);
-          if (!res.headersSent) res.end();
-        } catch (err) {
-          if (!res.headersSent) resCtx.error(err);
+        } catch {
+          /* ignore */
         }
-      };
-
-      (async () => {
-        try {
-          if (maxBodySize != null && maxBodySize > 0) {
-            const cl = req.headers["content-length"];
-            const len = cl ? parseInt(String(cl), 10) : NaN;
-            if (!isNaN(len) && len > maxBodySize) {
-              req.resume();
-              res.statusCode = 413;
-              res.setHeader("Content-Type", "application/json");
-              res.end(PAYLOAD_TOO_LARGE_BODY);
-              return;
-            }
-          }
-          if (!streamBody) {
-            const contentType = (req.headers["content-type"] as string) ?? "";
-            const bodyBuf = await readBody(req);
-            reqCtx.body =
-              contentType.includes("multipart/form-data") ? bodyBuf : parseBody(bodyBuf, contentType);
-          }
-          await runMiddleware(middlewares, reqCtx, resCtx, final);
-        } catch (err) {
-          if (!res.headersSent) resCtx.error(err);
-        }
-      })();
-      return;
-    }
-
-    res.statusCode = 404;
-    res.end();
-  };
-
-  const onRequest = (req: unknown, res: unknown) => handleRequest(req as IncomingMessage, res as ServerResponse);
-  if (httpServer) {
-    if (createdServer) {
-      httpServer.on("request", onRequest);
-    } else {
-      (httpServer as http.Server).on("request", onRequest);
-    }
+      },
+      close(ws) {
+        fireDisconnect(ws);
+      },
+      error() {},
+    }, defaultNs);
+    router.addHttp("GET", `${DEFAULT_IO_PATH}/poll`, (req, res) => {
+      const lastEventId = (req.query.lastEventId as string) ?? "";
+      const events = nsInternal._getEventsAfter(lastEventId);
+      res.json(events);
+    });
+    router.addHttp("POST", `${DEFAULT_IO_PATH}/emit`, (req, res) => {
+      const body = req.body as { type?: string; data?: unknown; ackId?: string };
+      if (body?.type) nsInternal._broadcastPayload({ type: body.type, data: body.data, ackId: body.ackId });
+      res.status(204).end();
+    });
   }
 
   const app: App = {
-    get server() {
-      if (useUws) return undefined;
-      return (httpServer as App["server"]) ?? undefined;
-    },
     getRouter() {
       return router;
     },
@@ -401,59 +218,31 @@ export function createServer(options: CreateServerOptions = {}): App {
       return app;
     },
     async listen() {
-      if (useUws) {
-        uwsApp = createUwsServer({
-          port,
-          host,
-          router,
-          middlewares,
-          wsNamespaces,
-          timeout,
-          maxBodySize,
-          pingInterval: options.pingInterval ?? pingInterval,
-          recoveryBufferSize: options.recoveryBufferSize ?? 100,
-        });
-        return new Promise<void>((resolve, reject) => {
-          (uwsApp as { listen: (h: string, p: number, cb: (token: unknown) => void) => void }).listen(host, port, (token) => {
-            if (token) resolve();
-            else reject(new Error("uWS failed to listen"));
-          });
-        });
-      }
-      if (wsEnabled && httpServer && "on" in httpServer) {
-        await createWsServer(httpServer as http.Server, (p) => router.matchWs(p), {
-          pingInterval: options.pingInterval ?? pingInterval,
-          perMessageDeflate: options.wsCompression ?? false,
-        });
-      }
+      uwsApp = createUwsServer({
+        port,
+        host,
+        router,
+        middlewares,
+        wsNamespaces,
+        timeout,
+        maxBodySize,
+        pingInterval: options.pingInterval ?? pingInterval,
+        recoveryBufferSize: options.recoveryBufferSize ?? 100,
+        handleRpc: (payload) => runRpcRequest(router, middlewares, payload),
+      });
       return new Promise<void>((resolve, reject) => {
-        if (!createdServer) {
-          resolve();
-          return;
-        }
-        (httpServer as ServerLike).listen(port, host, () => resolve());
-        if (httpServer && "on" in httpServer) (httpServer as http.Server).on("error", reject);
+        (uwsApp as { listen: (h: string, p: number, cb: (token: unknown) => void) => void }).listen(host, port, (token) => {
+          if (token) resolve();
+          else reject(new Error("uWS failed to listen"));
+        });
       });
     },
     async close() {
       if (uwsApp) {
         (uwsApp as { close: () => void }).close();
         uwsApp = null;
-        return;
       }
-      return new Promise<void>((resolve, reject) => {
-        if (!httpServer) {
-          resolve();
-          return;
-        }
-        if (!createdServer) {
-          if ("removeAllListeners" in httpServer) (httpServer as http.Server).removeAllListeners("request");
-          resolve();
-          return;
-        }
-        (httpServer as ServerLike).close((err?: Error) => (err ? reject(err) : resolve()));
-        httpServer = null;
-      });
+      return Promise.resolve();
     },
   };
 

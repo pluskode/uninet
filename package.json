@@ -1,6 +1,6 @@
 {
   "name": "uninet",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "HTTP, WebSocket, and SSE server for Node.js — server only; use uninet-client for client (no dependency)",
   "type": "module",
   "main": "dist/index.cjs",
@@ -19,17 +19,16 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsup src/index.ts --format cjs,esm --dts --clean --external ws --external supertest",
+    "build": "tsup src/index.ts --format cjs,esm --dts --clean --minify --external ws --external supertest",
     "dev": "tsup src/index.ts --format cjs,esm --dts --watch --external ws",
     "test": "node --import tsx --test test/router.test.ts test/middleware.test.ts test/body-validator.test.ts test/integration.test.ts test/deep.test.ts test/full-features.test.ts test/contract.test.ts test/phase-d.test.ts",
     "test:backend-json-db": "node --import tsx --test --test-concurrency=1 examples/backend-json-db/test-number/api.test.ts",
     "test:full": "npm run test && npm run test:backend-json-db",
     "e2e": "node --import tsx test/e2e-runner.ts",
     "e2e:server": "node --import tsx test/e2e-server.ts",
-    "bench": "node --import tsx scripts/bench-http.ts"
-  },
-  "engines": {
-    "node": ">=18.0.0"
+    "bench": "node --import tsx scripts/bench-http.ts",
+    "test:quick": "node test-quick.mjs",
+    "local:publish": "npm run build && npm pack"
   },
   "keywords": [
     "http",

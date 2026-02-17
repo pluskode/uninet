@@ -65,7 +65,11 @@ export function createWsNamespace(path: string, recoveryBufferSize = 100, adapte
     if (toSocketIdOrRoom) {
       const socket = sockets.get(toSocketIdOrRoom);
       if (socket) {
-        sendPacket(socket, packet as WsPacket & { ackId?: string });
+        try {
+          socket.send(payload);
+        } catch {
+          /* ignore */
+        }
         return;
       }
       const roomSocketIds = rooms.get(toSocketIdOrRoom);
@@ -100,15 +104,37 @@ export function createWsNamespace(path: string, recoveryBufferSize = 100, adapte
         emit(event: string, data?: unknown, options?: WsEmitOptions) {
           const p = buildPacket(event, data, options);
           addToBuffer(p);
+          const payload = JSON.stringify(p);
           const socket = sockets.get(socketIdOrRoomId);
           if (socket) {
-            sendPacket(socket, p, options?.ack);
+            if (options?.ack) {
+              sendPacket(socket, p, options.ack);
+            } else {
+              try {
+                socket.send(payload);
+              } catch {
+                /* ignore */
+              }
+            }
           } else {
             const roomSocketIds = rooms.get(socketIdOrRoomId);
             if (roomSocketIds) {
-              for (const id of roomSocketIds) {
-                const s = sockets.get(id);
-                if (s) sendPacket(s, p, options?.ack);
+              if (options?.ack) {
+                for (const id of roomSocketIds) {
+                  const s = sockets.get(id);
+                  if (s) sendPacket(s, p, options.ack);
+                }
+              } else {
+                for (const id of roomSocketIds) {
+                  const s = sockets.get(id);
+                  if (s) {
+                    try {
+                      s.send(payload);
+                    } catch {
+                      /* ignore */
+                    }
+                  }
+                }
               }
             }
           }

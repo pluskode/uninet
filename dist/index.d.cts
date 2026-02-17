@@ -1,5 +1,9 @@
-import * as node_http from 'node:http';
 import { IncomingMessage, ServerResponse } from 'node:http';
+
+/**
+ * Core types for the unified networking runtime.
+ * One request/response abstraction across HTTP, WS upgrade, and SSE.
+ */
 
 /** Parsed query string: string or array of strings per key */
 type QueryRecord = Record<string, string | string[] | undefined>;
@@ -37,6 +41,8 @@ interface RequestContext {
     bodyStream?: IncomingMessage;
     /** Context from middleware (auth userId, tenant, etc.). Populate in middleware, use in handler. */
     context?: Record<string, unknown>;
+    /** Current user's WebSocket socket id (set when same session has live WS; used by io.emit(req, ...)). */
+    socketId?: string;
     /** Raw Node.js IncomingMessage */
     raw: IncomingMessage;
 }
@@ -197,16 +203,6 @@ interface SseEvent {
 }
 /** Factory called when SSE client connects. Receives stream and request. */
 type SseStreamFactory = (stream: SseStream, req: RequestContext) => void | Promise<void>;
-/** Pluggable transport: same API surface as Node HTTP server for request/listen/close. */
-interface HttpServerLike {
-    on(event: "request", handler: (req: node_http.IncomingMessage, res: node_http.ServerResponse) => void): void;
-    listen(port: number, host: string, callback?: () => void): void;
-    close(callback?: (err?: Error) => void): void;
-}
-/** Factory for pluggable HTTP transport (default: Node http; alternate: uWS/Bun adapter). */
-interface Transport {
-    createServer(): HttpServerLike;
-}
 /** Server creation options */
 interface CreateServerOptions {
     port?: number;
@@ -217,27 +213,26 @@ interface CreateServerOptions {
     sse?: boolean;
     /** Request timeout in ms */
     timeout?: number;
-    /** Optional: pass existing Node HTTP server to attach to (embedded mode) */
-    server?: node_http.Server;
     /** Heartbeat ping interval in ms (0 = disabled) */
     pingInterval?: number;
     /** Connection state recovery: store last N event ids per socket for replay */
     recoveryBufferSize?: number;
-    /** HTTP engine: "uws" (default) or "node". uWS gives higher throughput; use "node" for compatibility. */
-    engine?: "node" | "uws";
     /** Enable WebSocket per-message deflate compression (default: false) */
     wsCompression?: boolean;
-    /** Use HTTP/2 (Node ALPN). When true or { key, cert }, uses http2.createServer/createSecureServer. WS not supported with HTTP/2. */
-    http2?: boolean | {
-        key: string;
-        cert: string;
-    };
-    /** Pluggable transport (default: Node HTTP). Use for alternate backends (e.g. uWS). */
-    transport?: Transport;
     /** Max request body size in bytes. Reject with 413 if Content-Length exceeds. Default: no limit. */
     maxBodySize?: number;
     /** Debug mode: log requests, slow request highlight. Dev only. */
     debug?: boolean;
+    /** CORS middleware: true = defaults, or options (origin, credentials, etc.). Applied first. */
+    cors?: boolean | Record<string, unknown>;
+    /** Body parser middleware (default: true). Set false to disable. */
+    bodyParser?: boolean;
+    /** Cookie parser middleware (default: true). Set false to disable, or string for signed cookie secret. */
+    cookieParser?: boolean | string;
+    /** Access log middleware: true = defaults, or options (format, ignorePaths, stream). */
+    accessLog?: boolean | Record<string, unknown>;
+    /** Security headers middleware: true = defaults, or options (hsts, frameOptions, etc.). */
+    securityHeaders?: boolean | Record<string, unknown>;
 }
 /** Options for app.ws() (e.g. adapter for distributed WS). */
 interface WsRouteOptions {
@@ -275,13 +270,10 @@ interface App {
     sse(path: string, streamFactory: SseStreamFactory): App;
     listen(): Promise<void>;
     close(): Promise<void>;
-    /** Underlying HTTP server (for embedding or getting address when port is 0); may be Node Server or pluggable HttpServerLike */
-    readonly server?: node_http.Server | HttpServerLike;
 }
 
 /**
- * Single createServer() entry: wraps Node http.createServer or optional uWS engine.
- * Upgrade handling for WS; stream handling for SSE; one request lifecycle.
+ * createServer: uWS-backed HTTP, WebSocket, SSE. Single engine.
  */
 
 declare function createServer(options?: CreateServerOptions): App;
@@ -292,7 +284,7 @@ declare function createServer(options?: CreateServerOptions): App;
  */
 
 /** Lazy request context: headers and query computed on first access to reduce work when unused. */
-declare function createRequestContext(raw: IncomingMessage, pathOnly: string, params?: Record<string, string>): RequestContext;
+declare function createRequestContext(raw: IncomingMessage, pathOnly: string, params?: Record<string, string>, searchOverride?: string, methodOverride?: string): RequestContext;
 declare function createResponseContext(raw: ServerResponse): ResponseContext;
 
 /**
@@ -346,7 +338,8 @@ declare class Router {
         params: Record<string, string>;
         namespace: WsNamespace;
     } | null;
-    private walk;
+    /** Walk path string directly without allocating segments array (hot path). */
+    private walkPath;
     /** List all registered HTTP routes (method + path). */
     listHttpRoutes(): {
         method: string;
@@ -402,15 +395,6 @@ interface WsNamespaceInternal extends WsNamespace {
     _deliverFromRemote(message: WsAdapterMessage): void;
 }
 declare function createWsNamespace(path: string, recoveryBufferSize?: number, adapter?: WsAdapter): WsNamespaceInternal;
-
-declare function createWsServer(server: node_http.Server, pathMatch: (path: string) => {
-    handlers: WsHandlers;
-    params: Record<string, string>;
-    namespace: WsNamespace;
-} | null, options?: {
-    pingInterval?: number;
-    perMessageDeflate?: boolean;
-}): Promise<void>;
 
 /**
  * Body parser middleware: no-op when server already parses body (JSON, urlencoded, text).
@@ -712,14 +696,7 @@ interface StructuredLogPayload {
 declare function structuredLog(options?: StructuredLogOptions): Middleware;
 
 /**
- * Default Node HTTP transport. Pluggable via options.transport.
- */
-
-declare const defaultTransport: Transport;
-
-/**
- * Test client for in-process requests. Use with app.server.
- * Requires optional dependency: npm install supertest @types/supertest
+ * Test client placeholder. uninet uses uWS only; for integration tests, hit the listening server over HTTP.
  */
 
 interface TestClient {
@@ -738,11 +715,8 @@ interface TestRequest {
         body: unknown;
     }) => T | Promise<T>): Promise<T>;
 }
-/**
- * Create a supertest-style test client for the app.
- * Requires: npm install supertest (optional peer)
- */
-declare function createTestClient(app: App): Promise<TestClient>;
+/** uninet uses uWS only; no in-process Node server. Use HTTP requests to the listening server for integration tests. */
+declare function createTestClient(_app: App): Promise<TestClient>;
 
 /**
  * Stream request body to file — for large uploads without buffering in memory.
@@ -756,4 +730,77 @@ declare function createTestClient(app: App): Promise<TestClient>;
  */
 declare function streamToFile(stream: IncomingMessage | NodeJS.ReadableStream, filePath: string): Promise<void>;
 
-export { type AccessLogOptions, type App, type CompressOptions, type CookieOptions, type CorsOptions, type CreateServerOptions, type CreateUploadOptions, type GracefulShutdownOptions, type HealthOptions, HttpError, type HttpHandler, type HttpRouteOptions, type HttpServerLike, type Middleware, type ParamsRecord, type ParseSchema$1 as ParseSchema, type PrefixRouter, type QueryRecord, type RateLimitOptions, type RateLimitPathConfig, type RequestContext, type RequestIdOptions, type ResponseContext, Router, type RouterListRoutes, type SecurityHeadersOptions, type SseEvent, type SseStream, type SseStreamFactory, type StaticFilesOptions, type StructuredLogOptions, type StructuredLogPayload, type Transport, type UploadField, type WsAdapter, type WsAdapterMessage, type WsEmit, type WsEmitOptions, type WsHandlers, type WsNamespace, type WsPacket, type WsRouteOptions, type WsSocket, type WsSocketExtended, accessLog, bodyParser, bodyValidator, compress, cookieParser, cors, createError, createRequestContext, createResponseContext, createServer, createSseStream, createStatic, createTestClient, createUpload, createWsFileReceiver, createWsNamespace, createWsServer, defaultTransport, formatError, getStickyKey, gracefulShutdown, health, isHttpError, queryValidator, rateLimit, requestId, runMiddleware, securityHeaders, streamToFile, structuredLog };
+/**
+ * Logout handler: clear auth cookies and send 204. Use with app.post("/auth/logout", createLogoutHandler([...])).
+ * Does not require cookieParser; sets Set-Cookie with Max-Age=0 to clear cookies.
+ */
+
+interface CreateLogoutHandlerOptions {
+    /** Cookie names to clear (e.g. ["session", "token"]) */
+    cookieNames?: string[];
+    /** Path used when clearing cookies (default: "/") */
+    path?: string;
+    /** Domain used when clearing cookies (optional) */
+    domain?: string;
+}
+/**
+ * Returns an HTTP handler that clears the given cookies and sends 204 No Content.
+ * Works with or without cookieParser. Use after cookieParser if you also want res.clearCookie() available elsewhere.
+ *
+ * @example
+ * app.use(cookieParser());
+ * app.post("/auth/logout", createLogoutHandler(["session", "token"]));
+ *
+ * // Or with options:
+ * app.post("/auth/logout", createLogoutHandler({ cookieNames: ["session"], path: "/" }));
+ */
+declare function createLogoutHandler(cookieNamesOrOptions?: string[] | CreateLogoutHandlerOptions): HttpHandler;
+
+/**
+ * Socket.IO-style simple `io` API: single default namespace, use anywhere.
+ * No app.ws() needed when using default io; io.on("connection", ...), io.emit(req, ...), io.broadcast(...).
+ */
+
+declare const DEFAULT_IO_PATH = "/";
+/** Request-like with optional socketId (for io.emit(req, event, data)) */
+interface ReqWithSocketId {
+    socketId?: string;
+}
+/** Socket adapter passed to io.on("connection", (socket) => ...). Client events via socket.on("event", fn). */
+interface IoSocket {
+    readonly id: string;
+    emit(event: string, data?: unknown): void;
+    join(roomId: string): void;
+    leave(roomId: string): void;
+    rooms(): string[];
+    on(event: string, fn: (data?: unknown) => void): void;
+}
+/** Io API: emit(req), broadcast, to(), has, join, leave, rooms, socketIds, count, on("connection"). */
+interface IoAPI {
+    emit(req: ReqWithSocketId, event: string, data?: unknown): void;
+    broadcast(event: string, data?: unknown, options?: WsEmitOptions): void;
+    broadcastExcept(reqOrSocketId: ReqWithSocketId | string, event: string, data?: unknown): void;
+    to(socketIdOrRoomId: string | string[]): {
+        emit(event: string, data?: unknown, options?: WsEmitOptions): void;
+    };
+    has(socketId: string): boolean;
+    join(socketId: string, roomId: string): void;
+    leave(socketId: string, roomId: string): void;
+    rooms(socketId: string): string[];
+    socketIds(): string[];
+    count(): number;
+    on(event: "connection", cb: (socket: IoSocket) => void): void;
+}
+/** Set by createServer when ws: true. Do not call from app code. */
+declare function setDefaultNamespace(ns: WsNamespaceInternal | null): void;
+/** For default WS handlers: create socket adapter and fire connection listeners. */
+declare function fireConnection(ext: WsSocketExtended): IoSocket;
+/** For default WS handlers: dispatch client event to socket.on handlers. */
+declare function dispatchMessage(ext: WsSocketExtended, ev: string, d?: unknown): void;
+/** For default WS handlers: remove adapter and call disconnect listeners. */
+declare function fireDisconnect(ext: WsSocketExtended): void;
+
+/** The singleton io instance. Use after createServer({ ws: true }) and app.listen(). Lazy-created so HTTP-only apps don't allocate. */
+declare const io: IoAPI;
+
+export { type AccessLogOptions, type App, type CompressOptions, type CookieOptions, type CorsOptions, type CreateLogoutHandlerOptions, type CreateServerOptions, type CreateUploadOptions, DEFAULT_IO_PATH, type GracefulShutdownOptions, type HealthOptions, HttpError, type HttpHandler, type HttpRouteOptions, type IoAPI, type IoSocket, type Middleware, type ParamsRecord, type ParseSchema$1 as ParseSchema, type PrefixRouter, type QueryRecord, type RateLimitOptions, type RateLimitPathConfig, type ReqWithSocketId, type RequestContext, type RequestIdOptions, type ResponseContext, Router, type RouterListRoutes, type SecurityHeadersOptions, type SseEvent, type SseStream, type SseStreamFactory, type StaticFilesOptions, type StructuredLogOptions, type StructuredLogPayload, type UploadField, type WsAdapter, type WsAdapterMessage, type WsEmit, type WsEmitOptions, type WsHandlers, type WsNamespace, type WsPacket, type WsRouteOptions, type WsSocket, type WsSocketExtended, accessLog, bodyParser, bodyValidator, compress, cookieParser, cors, createError, createLogoutHandler, createRequestContext, createResponseContext, createServer, createSseStream, createStatic, createTestClient, createUpload, createWsFileReceiver, createWsNamespace, dispatchMessage, fireConnection, fireDisconnect, formatError, getStickyKey, gracefulShutdown, health, io, isHttpError, queryValidator, rateLimit, requestId, runMiddleware, securityHeaders, setDefaultNamespace, streamToFile, structuredLog };
