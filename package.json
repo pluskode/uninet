@@ -1,6 +1,6 @@
 {
   "name": "uninet",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "HTTP, WebSocket, and SSE server for Node.js — server only; use uninet-client for client (no dependency)",
   "type": "module",
   "main": "dist/index.cjs",

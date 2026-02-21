@@ -21,9 +21,13 @@ npm install uninet-client   # client (in app or another repo)
 - **Lighter than Socket.IO** — optional `ws` only when you enable WebSocket.
 - **Server + client split** — uninet (server) and uninet-client (client) are separate packages with no dependency.
 
-**Comparison & benchmarks:** [docs/COMPARISON.md](docs/COMPARISON.md) — SDK/client compatibility (Socket.IO–style), features vs Express/Socket.IO/Fastify/Hono, performance & throughput.
+**Comparison & benchmarks:** [COMPARISON.md](COMPARISON.md) — SDK/client compatibility (Socket.IO–style), features vs Express/Socket.IO/Fastify/Hono, performance & throughput.
 
-**Platform support:** Server = Node.js (Windows, macOS, Linux). Client = **Android, iOS, Windows, macOS, Linux** — browser, Node, or React Native / JS runtimes (same API; see [docs/COMPARISON.md#11-platform-support](docs/COMPARISON.md#11-platform-support)).
+**Platform support:** Server = Node.js (Windows, macOS, Linux). Client = **Android, iOS, Windows, macOS, Linux** — browser, Node, or React Native / JS runtimes (same API; see [COMPARISON.md#11-platform-support](COMPARISON.md#11-platform-support)).
+
+**Docs & examples:**
+- [Features-example.md](Features-example.md) — har feature ke production-ready examples (min 2 per feature).
+- [webscokets-example.md](webscokets-example.md) — WebSocket: simple `io` API + app.ws() custom path.
 
 ## Install
 
@@ -336,6 +340,10 @@ All public types are exported from `uninet`: `RequestContext`, `ResponseContext`
 - SSE uses raw `ServerResponse.write`; no extra buffering.
 - Optional `ws` is lazy-loaded when the first upgrade is handled.
 - **Hot paths:** Use `res.sendPrepared(Buffer.from('{"ok":1}', "utf8"))` for static/semi-static JSON to skip `JSON.stringify`.
+
+## Author
+
+**Arun** — [LinkedIn](https://www.linkedin.com/in/arun-pluskode/) · [GitHub](https://github.com/pluskode) · [pluskode.com](https://pluskode.com/)
 
 ## License
 
