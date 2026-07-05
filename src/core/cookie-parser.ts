@@ -3,6 +3,7 @@
  * res.cookie() and res.clearCookie() for setting cookies. Optional signing.
  */
 
+import { createHmac } from "node:crypto";
 import type { Middleware, CookieOptions } from "../types.js";
 
 function parseCookie(header: string): Record<string, string> {
@@ -61,24 +62,7 @@ export function cookieParser(secret?: string): Middleware {
 }
 
 function sign(value: string, secret: string): string {
-  const crypto = getCrypto();
-  if (!crypto) return value;
-  const h = crypto.createHmac("sha256", secret);
+  const h = createHmac("sha256", secret);
   h.update(value);
   return `s:${value}.${h.digest("hex").slice(0, 32)}`;
-}
-
-function getCrypto(): typeof import("node:crypto") | null {
-  try {
-    if (typeof require !== "undefined") return require("node:crypto") as typeof import("node:crypto");
-  } catch {
-    // ignore
-  }
-  try {
-    const { createRequire } = require("node:module") as { createRequire: (u: string) => NodeRequire };
-    const u = (typeof import.meta !== "undefined" && (import.meta as { url?: string }).url) || "";
-    return createRequire(u)("node:crypto") as typeof import("node:crypto");
-  } catch {
-    return null;
-  }
 }

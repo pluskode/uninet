@@ -11,6 +11,9 @@ export function runMiddleware(
   res: ResponseContext,
   final: () => void | Promise<void>
 ): void | Promise<void> {
+  if (middlewares.length === 0) {
+    return final();
+  }
   let i = 0;
   const next = (): Promise<void> => {
     if (i >= middlewares.length) {

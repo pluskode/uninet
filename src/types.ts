@@ -228,6 +228,8 @@ export type SseStreamFactory = (
 export interface CreateServerOptions {
   port?: number;
   host?: string;
+  /** Engine to use: "uws" (default) or "node" (built-in HTTP) */
+  engine?: "uws" | "node";
   /** Enable WebSocket upgrade handling (optional dependency `ws`) */
   ws?: boolean;
   /** Enable SSE route registration */

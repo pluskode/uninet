@@ -54,6 +54,7 @@ function nextSegment(path: string, start: number): [string, number] {
 
 export class Router {
   private roots: Map<string, TrieNode> = new Map();
+  private matchCache: Map<string, { route: Route }> = new Map();
 
   private ensureMethod(method: string): TrieNode {
     let root = this.roots.get(method);
@@ -114,11 +115,23 @@ export class Router {
   }
 
   match(method: string, path: string): { route: Route; params: Record<string, string> } | null {
+    const cacheKey = method + ":" + path;
+    const cached = this.matchCache.get(cacheKey);
+    if (cached) {
+      return { route: cached.route, params: {} };
+    }
+
     const root = this.roots.get(method) ?? this.roots.get("*");
     if (!root) return null;
     const params: Record<string, string> = {};
     const found = this.walkPath(root, path, 0, params);
-    return found ? { route: found, params } : null;
+    if (found) {
+      if (Object.keys(params).length === 0) {
+        this.matchCache.set(cacheKey, { route: found });
+      }
+      return { route: found, params };
+    }
+    return null;
   }
 
   /** Match WebSocket upgrade by path only. */

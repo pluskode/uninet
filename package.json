@@ -1,6 +1,6 @@
 {
   "name": "uninet",
-  "version": "0.1.2",
+  "version": "1.0.1",
   "description": "HTTP, WebSocket, and SSE server for Node.js — server only; use uninet-client for client (no dependency)",
   "type": "module",
   "main": "dist/index.cjs",
@@ -28,7 +28,8 @@
     "e2e:server": "node --import tsx test/e2e-server.ts",
     "bench": "node --import tsx scripts/bench-http.ts",
     "test:quick": "node test-quick.mjs",
-    "local:publish": "npm run build && npm pack"
+    "local:publish": "npm run build && npm pack",
+    "publish": "npm run build && npm publish --access public"
   },
   "keywords": [
     "http",

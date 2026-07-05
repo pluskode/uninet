@@ -207,6 +207,8 @@ type SseStreamFactory = (stream: SseStream, req: RequestContext) => void | Promi
 interface CreateServerOptions {
     port?: number;
     host?: string;
+    /** Engine to use: "uws" (default) or "node" (built-in HTTP) */
+    engine?: "uws" | "node";
     /** Enable WebSocket upgrade handling (optional dependency `ws`) */
     ws?: boolean;
     /** Enable SSE route registration */
@@ -278,13 +280,7 @@ interface App {
 
 declare function createServer(options?: CreateServerOptions): App;
 
-/**
- * Request/Response context creation from Node.js IncomingMessage and ServerResponse.
- * Minimal allocations; headers parsed once.
- */
-
-/** Lazy request context: headers and query computed on first access to reduce work when unused. */
-declare function createRequestContext(raw: IncomingMessage, pathOnly: string, params?: Record<string, string>, searchOverride?: string, methodOverride?: string): RequestContext;
+declare function createRequestContext(raw: IncomingMessage, pathOnly: string, params?: Record<string, string>, search?: string, method?: string): RequestContext;
 declare function createResponseContext(raw: ServerResponse): ResponseContext;
 
 /**
@@ -323,6 +319,7 @@ interface SseRoute {
 type Route = HttpRoute | WsRoute | SseRoute;
 declare class Router {
     private roots;
+    private matchCache;
     private ensureMethod;
     private addToNode;
     addHttp(method: string, path: string, handler: HttpHandler, options?: HttpRouteOptions): void;
@@ -644,6 +641,8 @@ declare function createStatic(options: StaticFilesOptions): Middleware;
 
 /**
  * Compression middleware: gzip response body when Accept-Encoding: gzip and size > threshold.
+ * Installs a cooperative transform hook on the response context (works on both
+ * uWS and Node engines); does not rely on res.raw.end existing.
  */
 
 interface CompressOptions {

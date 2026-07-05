@@ -209,13 +209,8 @@ export function createWsNamespace(path: string, recoveryBufferSize = 100, adapte
 
   if (adapter) {
     const unsub = adapter.subscribe(path, (msg) => ns._deliverFromRemote(msg));
-    if (typeof unsub === "function") {
-      const origRemove = ns._remove.bind(ns);
-      ns._remove = (socket) => {
-        origRemove(socket);
-        // Optionally unsubscribe when last socket leaves (not required for Redis)
-      };
-    }
+    (ns as WsNamespaceInternal & { _unsubscribe?: () => void })._unsubscribe =
+      typeof unsub === "function" ? unsub : undefined;
   }
   return ns;
 }

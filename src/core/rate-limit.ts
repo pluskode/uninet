@@ -35,15 +35,6 @@ interface Entry {
   resetAt: number;
 }
 
-const store = new Map<string, Entry>();
-
-function prune() {
-  const now = Date.now();
-  for (const [k, v] of store.entries()) {
-    if (v.resetAt <= now) store.delete(k);
-  }
-}
-
 function getPathConfig(path: string, opts: RateLimitOptions): { windowMs: number; max: number } {
   const def = opts.default ?? { windowMs: opts.windowMs ?? 60_000, max: opts.max ?? 200 };
   if (!opts.paths) return def;
@@ -61,6 +52,14 @@ export function rateLimit(options: RateLimitOptions): Middleware {
       const ip = typeof forwarded === "string" ? forwarded.split(",")[0]?.trim() : forwarded;
       return ip ?? req.raw?.socket?.remoteAddress ?? req.path ?? "unknown";
     });
+
+  const store = new Map<string, Entry>();
+  function prune() {
+    const now = Date.now();
+    for (const [k, v] of store.entries()) {
+      if (v.resetAt <= now) store.delete(k);
+    }
+  }
 
   return (req, res, next) => {
     if (matchesIgnore(req.path ?? "", options.ignorePaths)) return next();

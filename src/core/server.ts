@@ -29,6 +29,48 @@ import {
   dispatchMessage,
   fireDisconnect,
 } from "../io/io.js";
+import * as http from "node:http";
+import { createRequestContext, createResponseContext } from "./context.js";
+import { createSseStream } from "../sse/sse.js";
+import { runMiddleware } from "./middleware.js";
+
+const NOT_FOUND_BODY = Buffer.from('{"message":"Not Found","statusCode":404}', "utf8");
+const PAYLOAD_TOO_LARGE_BODY = Buffer.from('{"message":"Payload Too Large","statusCode":413}', "utf8");
+
+function readBody(raw: http.IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    raw.on("data", (chunk: Buffer) => chunks.push(chunk));
+    raw.on("end", () => resolve(Buffer.concat(chunks)));
+    raw.on("error", reject);
+  });
+}
+
+function parseBody(buffer: Buffer, contentType: string): unknown {
+  const ct = contentType.toLowerCase();
+  if (ct.includes("application/json")) {
+    try {
+      return JSON.parse(buffer.toString("utf8"));
+    } catch {
+      return undefined;
+    }
+  }
+  if (ct.includes("application/x-www-form-urlencoded")) {
+    const str = buffer.toString("utf8");
+    const out: Record<string, string | string[]> = {};
+    for (const part of str.split("&")) {
+      const eq = part.indexOf("=");
+      const k = decodeURIComponent(part.slice(0, eq).replace(/\+/g, " "));
+      const v = eq === -1 ? "" : decodeURIComponent(part.slice(eq + 1).replace(/\+/g, " "));
+      if (out[k] === undefined) out[k] = v;
+      else if (Array.isArray(out[k])) (out[k] as string[]).push(v);
+      else out[k] = [out[k] as string, v];
+    }
+    return out;
+  }
+  return buffer.length ? buffer.toString("utf8") : undefined;
+}
+
 
 export function createServer(options: CreateServerOptions = {}): App {
   const port = options.port ?? 3000;
@@ -61,6 +103,8 @@ export function createServer(options: CreateServerOptions = {}): App {
   const router = new Router();
   const wsNamespaces = new Map<string, WsNamespace>();
   let uwsApp: ReturnType<typeof createUwsServer> | null = null;
+  const useUws = options.engine !== "node";
+  let httpServer: http.Server | null = null;
 
   if (wsEnabled) {
     const recoverySize = options.recoveryBufferSize ?? 100;
@@ -218,29 +262,175 @@ export function createServer(options: CreateServerOptions = {}): App {
       return app;
     },
     async listen() {
-      uwsApp = createUwsServer({
-        port,
-        host,
-        router,
-        middlewares,
-        wsNamespaces,
-        timeout,
-        maxBodySize,
-        pingInterval: options.pingInterval ?? pingInterval,
-        recoveryBufferSize: options.recoveryBufferSize ?? 100,
-        handleRpc: (payload) => runRpcRequest(router, middlewares, payload),
-      });
-      return new Promise<void>((resolve, reject) => {
-        (uwsApp as { listen: (h: string, p: number, cb: (token: unknown) => void) => void }).listen(host, port, (token) => {
-          if (token) resolve();
-          else reject(new Error("uWS failed to listen"));
+      if (useUws) {
+        uwsApp = createUwsServer({
+          port,
+          host,
+          router,
+          middlewares,
+          wsNamespaces,
+          timeout,
+          maxBodySize,
+          pingInterval: options.pingInterval ?? pingInterval,
+          recoveryBufferSize: options.recoveryBufferSize ?? 100,
+          handleRpc: (payload) => runRpcRequest(router, middlewares, payload),
         });
-      });
+        return new Promise<void>((resolve, reject) => {
+          (uwsApp as { listen: (h: string, p: number, cb: (token: unknown) => void) => void }).listen(host, port, (token) => {
+            if (token) resolve();
+            else reject(new Error("uWS failed to listen"));
+          });
+        });
+      } else {
+        httpServer = http.createServer(async (req, res) => {
+          const url = req.url ?? "/";
+          const qIdx = url.indexOf("?");
+          const pathOnly = qIdx === -1 ? url : url.slice(0, qIdx);
+          const search = qIdx === -1 ? "" : url.slice(qIdx);
+          const method = (req.method ?? "GET").toUpperCase();
+          const contentType = req.headers["content-type"] ?? "";
+          const contentLength = req.headers["content-length"];
+
+          const match = router.match(method, pathOnly);
+          if (!match) {
+            res.statusCode = 404;
+            res.setHeader("Content-Type", "application/json");
+            res.end(NOT_FOUND_BODY);
+            return;
+          }
+
+          const { route, params } = match;
+
+          if (route.kind === "sse") {
+            const reqCtx = createRequestContext(req, pathOnly, params, search, method);
+            const resCtx = createResponseContext(res);
+            const final = () => {
+              if (res.headersSent) return;
+              const stream = createSseStream(res);
+              Promise.resolve(route.streamFactory(stream, reqCtx)).catch(() => {});
+            };
+            runMiddleware(middlewares, reqCtx, resCtx, final);
+            return;
+          }
+
+          if (route.kind === "http") {
+            const reqCtx = createRequestContext(req, pathOnly, params, search, method);
+            const resCtx = createResponseContext(res);
+            const handler = route.handler;
+            const streamBody = route.streamBody === true;
+            const bodySchema = route.bodySchema;
+            const querySchema = route.querySchema;
+
+            const runHandler = async (bodyBuf?: Buffer) => {
+              if (res.headersSent) return;
+              if (bodyBuf !== undefined && !streamBody) {
+                reqCtx.body = contentType.includes("multipart/form-data") ? bodyBuf : parseBody(bodyBuf, contentType);
+              }
+              const final = async () => {
+                if (res.headersSent) return;
+                try {
+                  if (querySchema) {
+                    try {
+                      reqCtx.query = querySchema.parse(reqCtx.query) as typeof reqCtx.query;
+                    } catch (e) {
+                      const err = e as Error & { issues?: unknown[] };
+                      resCtx.status(400);
+                      resCtx.json({
+                        message: "Validation failed",
+                        errors: (Array.isArray(err.issues) ? err.issues : null) ?? [{ message: String(e) }],
+                      });
+                      return;
+                    }
+                  }
+                  if (bodySchema && reqCtx.body !== undefined) {
+                    try {
+                      reqCtx.body = bodySchema.parse(reqCtx.body);
+                    } catch (e) {
+                      const err = e as Error & { issues?: unknown[] };
+                      resCtx.status(400);
+                      resCtx.json({
+                        message: "Validation failed",
+                        errors: (Array.isArray(err.issues) ? err.issues : null) ?? [{ message: String(e) }],
+                      });
+                      return;
+                    }
+                  }
+                  await handler(reqCtx, resCtx);
+                  if (!res.headersSent) resCtx.end();
+                } catch (err) {
+                  if (!res.headersSent) resCtx.error(err);
+                }
+              };
+              await runMiddleware(middlewares, reqCtx, resCtx, final);
+            };
+
+            if (maxBodySize != null && maxBodySize > 0) {
+              const len = contentLength ? parseInt(contentLength, 10) : NaN;
+              if (!isNaN(len) && len > maxBodySize) {
+                res.statusCode = 413;
+                res.setHeader("Content-Type", "application/json");
+                res.end(PAYLOAD_TOO_LARGE_BODY);
+                return;
+              }
+            }
+
+            if (streamBody) {
+              runHandler();
+              return;
+            }
+
+            const noBody =
+              method === "GET" || method === "HEAD" || method === "OPTIONS" || !contentLength || contentLength === "0";
+            if (noBody) {
+              runHandler();
+              return;
+            }
+
+            try {
+              const bodyBuf = await readBody(req);
+              runHandler(bodyBuf);
+            } catch (err) {
+              if (!res.headersSent) resCtx.error(err);
+            }
+          }
+        });
+
+        if (wsEnabled) {
+          const { createWsServer } = await import("../ws/ws-server.js");
+          await createWsServer(httpServer, (p) => {
+            const match = router.match("WS", p);
+            if (!match || match.route.kind !== "ws") return null;
+            return {
+              handlers: match.route.handlers,
+              params: match.params,
+              namespace: match.route.namespace,
+            };
+          }, {
+            pingInterval: options.pingInterval ?? pingInterval,
+            perMessageDeflate: options.wsCompression ?? false,
+            handleRpc: (payload) => runRpcRequest(router, middlewares, payload),
+          });
+        }
+
+        return new Promise<void>((resolve, reject) => {
+          httpServer!.listen(port, host, () => resolve());
+          httpServer!.on("error", reject);
+        });
+      }
     },
     async close() {
       if (uwsApp) {
         (uwsApp as { close: () => void }).close();
         uwsApp = null;
+      }
+      if (httpServer) {
+        await new Promise<void>((resolve, reject) => {
+          httpServer!.close((err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+        httpServer = null;
       }
       return Promise.resolve();
     },

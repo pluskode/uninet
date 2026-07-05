@@ -1,15 +1,9 @@
-/**
- * Request/Response context creation from Node.js IncomingMessage and ServerResponse.
- * Minimal allocations; headers parsed once.
- */
-
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { RequestContext, ResponseContext, QueryRecord } from "../types.js";
 import { formatError } from "./errors.js";
 
-const QUERY_SEP = "?";
 const AMP = "&";
 const EQ = "=";
 
@@ -21,7 +15,9 @@ function parseQuery(search: string): QueryRecord {
     const i = part.indexOf(EQ);
     if (i === -1) {
       const k = decodeURIComponent(part.replace(/\+/g, " "));
-      out[k] = out[k] === undefined ? "" : (Array.isArray(out[k]) ? out[k] : [out[k] as string, ""]);
+      if (out[k] === undefined) out[k] = "";
+      else if (Array.isArray(out[k])) (out[k] as string[]).push("");
+      else out[k] = [out[k] as string, ""];
     } else {
       const k = decodeURIComponent(part.slice(0, i).replace(/\+/g, " "));
       const v = decodeURIComponent(part.slice(i + 1).replace(/\+/g, " "));
@@ -43,127 +39,155 @@ function headersToRecord(raw: IncomingMessage["headers"]): Record<string, string
   return out;
 }
 
-/** Lazy request context: headers and query computed on first access to reduce work when unused. */
+class RequestContextImpl implements RequestContext {
+  private _headers: Record<string, string> | null = null;
+  private _query: QueryRecord | null = null;
+  body: unknown = undefined;
+
+  constructor(
+    public raw: IncomingMessage,
+    public path: string,
+    public params: Record<string, string>,
+    private _search: string,
+    public method: string
+  ) {}
+
+  get url() {
+    return this.path + this._search;
+  }
+
+  get headers() {
+    if (this._headers === null) {
+      this._headers = headersToRecord(this.raw.headers);
+    }
+    return this._headers;
+  }
+
+  get query() {
+    if (this._query === null) {
+      this._query = parseQuery(this._search);
+    }
+    return this._query;
+  }
+
+  set query(val) {
+    this._query = val;
+  }
+
+  get bodyStream() {
+    return this.raw;
+  }
+}
+
+class ResponseContextImpl implements ResponseContext {
+  statusCode = 200;
+
+  constructor(public raw: ServerResponse) {}
+
+  status(code: number) {
+    this.statusCode = code;
+    this.raw.statusCode = code;
+    return this;
+  }
+
+  setHeader(name: string, value: string | number | readonly string[]) {
+    this.raw.setHeader(name, Array.isArray(value) ? value : String(value));
+    return this;
+  }
+
+  json(data: unknown) {
+    if (!this.raw.headersSent) {
+      this.raw.statusCode = this.statusCode;
+      this.raw.setHeader("Content-Type", "application/json; charset=utf-8");
+    }
+    this.raw.end(JSON.stringify(data));
+  }
+
+  sendPrepared(body: Buffer | string, contentType = "application/json; charset=utf-8") {
+    if (!this.raw.headersSent) {
+      this.raw.statusCode = this.statusCode;
+      this.raw.setHeader("Content-Type", contentType);
+    }
+    this.raw.end(body);
+  }
+
+  text(data: string) {
+    if (!this.raw.headersSent) {
+      this.raw.statusCode = this.statusCode;
+      this.raw.setHeader("Content-Type", "text/plain; charset=utf-8");
+    }
+    this.raw.end(data);
+  }
+
+  redirect(url: string, code = 302) {
+    this.raw.statusCode = code;
+    this.raw.setHeader("Location", url);
+    this.raw.end();
+    return this;
+  }
+
+  error(err: unknown) {
+    const payload = formatError(err);
+    if (!this.raw.headersSent) {
+      this.raw.statusCode = payload.statusCode;
+      this.raw.setHeader("Content-Type", "application/json; charset=utf-8");
+    }
+    this.raw.end(JSON.stringify(payload));
+  }
+
+  end() {
+    this.raw.end();
+  }
+
+  async stream(iterable: AsyncIterable<string | Buffer>) {
+    if (this.raw.headersSent) return;
+    this.raw.statusCode = this.statusCode;
+    this.raw.setHeader("Transfer-Encoding", "chunked");
+    for await (const chunk of iterable) {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      this.raw.write(buf);
+    }
+    this.raw.end();
+  }
+
+  etag(hash: string) {
+    this.raw.setHeader("ETag", hash.startsWith('"') ? hash : `"${hash}"`);
+    return this;
+  }
+
+  async download(filePath: string, filename?: string) {
+    if (this.raw.headersSent) return;
+    try {
+      const name = filename ?? path.basename(filePath);
+      const safe = name.replace(/[^\w.-]/g, "_");
+      this.raw.statusCode = 200;
+      this.raw.setHeader("Content-Disposition", `attachment; filename="${safe}"`);
+      const stream = fs.createReadStream(filePath);
+      await new Promise<void>((resolve, reject) => {
+        stream.on("error", reject);
+        this.raw.on("finish", () => resolve());
+        stream.pipe(this.raw);
+      });
+    } catch {
+      if (!this.raw.headersSent) {
+        this.raw.statusCode = 404;
+        this.raw.setHeader("Content-Type", "application/json");
+        this.raw.end(Buffer.from('{"message":"Not Found","statusCode":404}', "utf8"));
+      }
+    }
+  }
+}
+
 export function createRequestContext(
   raw: IncomingMessage,
   pathOnly: string,
   params: Record<string, string> = {},
-  searchOverride?: string,
-  methodOverride?: string
+  search = "",
+  method = "GET"
 ): RequestContext {
-  const search = searchOverride ?? (() => {
-    const u = raw.url ?? "/";
-    return u.includes(QUERY_SEP) ? u.slice(u.indexOf(QUERY_SEP)) : "";
-  })();
-  const url = pathOnly + search;
-  const method = methodOverride ?? (raw.method ?? "GET").toUpperCase();
-  let _headers: Record<string, string> | null = null;
-  let _query: QueryRecord | null = null;
-  return {
-    method,
-    url,
-    path: pathOnly,
-    get headers() {
-      if (_headers === null) _headers = headersToRecord(raw.headers);
-      return _headers;
-    },
-    get query() {
-      if (_query === null) _query = parseQuery(search);
-      return _query;
-    },
-    params,
-    body: undefined,
-    bodyStream: raw,
-    raw,
-  };
+  return new RequestContextImpl(raw, pathOnly, params, search, method);
 }
 
 export function createResponseContext(raw: ServerResponse): ResponseContext {
-  let statusCode = 200;
-  const res: ResponseContext = {
-    raw,
-    status(code: number) {
-      statusCode = code;
-      raw.statusCode = code;
-      return res;
-    },
-    setHeader(name: string, value: string | number | readonly string[]) {
-      raw.setHeader(name, Array.isArray(value) ? value : String(value));
-      return res;
-    },
-    json(data: unknown) {
-      if (!raw.headersSent) {
-        raw.statusCode = statusCode;
-        raw.setHeader("Content-Type", "application/json; charset=utf-8");
-      }
-      raw.end(JSON.stringify(data));
-    },
-    sendPrepared(body: Buffer | string, contentType = "application/json; charset=utf-8") {
-      if (!raw.headersSent) {
-        raw.statusCode = statusCode;
-        raw.setHeader("Content-Type", contentType);
-      }
-      raw.end(body);
-    },
-    text(data: string) {
-      if (!raw.headersSent) {
-        raw.statusCode = statusCode;
-        raw.setHeader("Content-Type", "text/plain; charset=utf-8");
-      }
-      raw.end(data);
-    },
-    redirect(url: string, code = 302) {
-      raw.statusCode = code;
-      raw.setHeader("Location", url);
-      raw.end();
-      return res;
-    },
-    error(err: unknown) {
-      const payload = formatError(err);
-      if (!raw.headersSent) {
-        raw.statusCode = payload.statusCode;
-        raw.setHeader("Content-Type", "application/json; charset=utf-8");
-      }
-      raw.end(JSON.stringify(payload));
-    },
-    end() {
-      raw.end();
-    },
-    async stream(iterable: AsyncIterable<string | Buffer>) {
-      if (raw.headersSent) return;
-      raw.statusCode = statusCode;
-      raw.setHeader("Transfer-Encoding", "chunked");
-      for await (const chunk of iterable) {
-        const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-        raw.write(buf);
-      }
-      raw.end();
-    },
-    etag(hash: string) {
-      raw.setHeader("ETag", hash.startsWith('"') ? hash : `"${hash}"`);
-      return res;
-    },
-    async download(filePath: string, filename?: string) {
-      if (raw.headersSent) return;
-      try {
-        const name = filename ?? path.basename(filePath);
-        const safe = name.replace(/[^\w.-]/g, "_");
-        raw.statusCode = 200;
-        raw.setHeader("Content-Disposition", `attachment; filename="${safe}"`);
-        const stream = fs.createReadStream(filePath);
-        await new Promise<void>((resolve, reject) => {
-          stream.on("error", reject);
-          raw.on("finish", () => resolve());
-          stream.pipe(raw);
-        });
-      } catch (err) {
-        if (!raw.headersSent) {
-          raw.statusCode = 404;
-          raw.setHeader("Content-Type", "application/json");
-          raw.end(Buffer.from('{"message":"Not Found","statusCode":404}', "utf8"));
-        }
-      }
-    },
-  };
-  return res;
+  return new ResponseContextImpl(raw);
 }

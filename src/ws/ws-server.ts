@@ -1,7 +1,6 @@
 /**
  * WebSocket server: optional adapter using 'ws' when ws: true.
  * Socket.IO-style: namespace (io), broadcast, to(socketId|room).emit(), socket.join/leave.
- * Handles __rpc (socket-first API) when handleRpc is provided.
  */
 
 import type { IncomingMessage } from "node:http";
@@ -52,7 +51,6 @@ export async function createWsServer(
   options?: {
     pingInterval?: number;
     perMessageDeflate?: boolean;
-    /** When set, __rpc messages are handled (socket-first API); response sent as __rpc_response */
     handleRpc?: HandleRpc;
   }
 ): Promise<void> {

@@ -10,17 +10,27 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import * as path from "node:path";
 import type { Router } from "../core/router.js";
-import type { Middleware } from "../types.js";
+import type { Middleware, SseStream } from "../types.js";
 import { runMiddleware } from "../core/middleware.js";
-import { createRequestContextFromUws, createResponseContextFromUws, parseBody } from "./uws-bridge.js";
-import { createSseStream } from "../sse/sse.js";
+import {
+  createRequestContextFromUws,
+  createResponseContextFromUws,
+  parseBody,
+  type UwsHttpRequest,
+  type UwsHttpResponse,
+  type UwsResponseContext,
+} from "./uws-bridge.js";
 import type { WsNamespace } from "../types.js";
 import type { WsNamespaceInternal } from "../ws/ws-namespace.js";
 import type { HandleRpc } from "../ws/ws-server.js";
 import type { RpcPayload } from "../ws/ws-rpc.js";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const require = createRequire(import.meta.url);
+const __dirname = path.dirname(
+  typeof __filename !== "undefined" ? __filename : fileURLToPath(import.meta.url)
+);
+const require = createRequire(
+  (typeof __filename !== "undefined" ? __filename : import.meta.url) as string
+);
 
 function loadUws(): unknown {
   // From dist/ (bundle) or dist/engine/ -> package root has src/uws-core
@@ -54,59 +64,46 @@ export interface UwsApp {
   listen(host: string, port: number, cb: (listenSocket: unknown) => void): void;
 }
 
+interface UwsWsBehavior {
+  upgrade?: (res: UwsHttpResponse, req: UwsHttpRequest, context: unknown) => void;
+  open?: (ws: UwsWs) => void;
+  message?: (ws: UwsWs, msg: ArrayBuffer, isBinary: boolean) => void;
+  close?: (ws: UwsWs, code: number, msg: ArrayBuffer) => void;
+}
+
+interface UwsWs {
+  send(data: string | ArrayBuffer, isBinary?: boolean): number;
+  close(): void;
+  getUserData(): { ext?: import("../types.js").WsSocketExtended; url?: string };
+}
+
+interface UwsAppImpl {
+  any: (p: string, h: (res: UwsHttpResponse, req: UwsHttpRequest) => void) => UwsAppImpl;
+  ws: (p: string, b: UwsWsBehavior) => UwsAppImpl;
+  listen: (host: string, port: number, cb: (token: unknown) => void) => UwsAppImpl;
+  close: () => void;
+}
+
 export function createUwsServer(options: UwsServerOptions): UwsApp {
-  const { port, host, router, middlewares, wsNamespaces, maxBodySize, handleRpc } = options;
+  const { router, middlewares, wsNamespaces, maxBodySize, handleRpc } = options;
 
   const uws = loadUws() as { App: () => UwsAppImpl };
   let uwsApp = uws.App();
-
-  interface UwsReq {
-    getUrl(): string;
-    getMethod(): string;
-    getHeader(k: string): string;
-    forEach(cb: (k: string, v: string) => void): void;
-  }
-
-  interface UwsRes {
-    writeStatus(s: string): UwsRes;
-    writeHeader(k: string, v: string): UwsRes;
-    write(chunk: string | ArrayBuffer | Uint8Array): boolean;
-    end(body?: string | ArrayBuffer | Uint8Array, close?: boolean): UwsRes;
-    onData(handler: (chunk: ArrayBuffer, isLast: boolean) => void): UwsRes;
-    onAborted(handler: () => void): UwsRes;
-    cork(cb: () => void): void;
-  }
-
-  interface UwsAppImpl {
-    any: (p: string, h: (res: UwsRes, req: UwsReq) => void) => UwsAppImpl;
-    ws: (p: string, b: UwsWsBehavior) => UwsAppImpl;
-    listen: (port: number, host: string, cb: (token: unknown) => void) => UwsAppImpl;
-    close: () => void;
-  }
-
-  interface UwsWsBehavior {
-    upgrade?: (res: UwsRes, req: UwsReq, context: unknown) => void;
-    open?: (ws: UwsWs) => void;
-    message?: (ws: UwsWs, msg: ArrayBuffer, isBinary: boolean) => void;
-    close?: (ws: UwsWs, code: number, msg: ArrayBuffer) => void;
-  }
-
-  interface UwsWs {
-    send(data: string | ArrayBuffer, isBinary?: boolean): number;
-    close(): void;
-    getUserData(): { ext?: import("../types.js").WsSocketExtended };
-  }
 
   // Register WS routes first
   for (const [wsPath, namespace] of wsNamespaces) {
     const match = router.match("WS", wsPath);
     if (!match || match.route.kind !== "ws") continue;
-    const { handlers, params } = match;
+    const { route, params } = match;
+    const handlers = route.handlers;
 
     uwsApp = uwsApp.ws(wsPath, {
-      upgrade(res: UwsRes, req: UwsReq, context: unknown) {
-        const userData = { ext: undefined as import("../types.js").WsSocketExtended | undefined };
-        (res as unknown as { upgrade: (ud: unknown, key: string, protocol: string, ext: string, ctx: unknown) => void }).upgrade(
+      upgrade(res: UwsHttpResponse, req: UwsHttpRequest, context: unknown) {
+        const url = req.getUrl() || wsPath;
+        const userData = { ext: undefined as import("../types.js").WsSocketExtended | undefined, url };
+        (res as unknown as {
+          upgrade: (ud: unknown, key: string, protocol: string, ext: string, ctx: unknown) => void;
+        }).upgrade(
           userData,
           req.getHeader("sec-websocket-key"),
           req.getHeader("sec-websocket-protocol"),
@@ -148,9 +145,14 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
         ud.ext = extended;
         ns._add(extended);
 
-        const pathOnly = (ws as unknown as { url?: string }).url ?? wsPath;
+        const pathOnly = ud.url ?? wsPath;
         const reqCtx = createRequestContextFromUws(
-          { getUrl: () => pathOnly, getMethod: () => "GET", getHeader: () => "", forEach: () => {} } as UwsReq,
+          {
+            getUrl: () => pathOnly,
+            getMethod: () => "GET",
+            getHeader: () => "",
+            forEach: () => {},
+          } as UwsHttpRequest,
           pathOnly,
           params
         );
@@ -242,17 +244,44 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
     });
   }
 
+  function createSseStreamForUws(resCtx: UwsResponseContext): SseStream {
+    const CRLF = "\r\n";
+    const writer = resCtx.raw as unknown as {
+      write(c: string | Buffer): boolean;
+      end(): unknown;
+    };
+    return {
+      send(event: import("../types.js").SseEvent) {
+        let out = "";
+        if (event.type) out += `event: ${event.type}${CRLF}`;
+        if (event.id != null) out += `id: ${String(event.id)}${CRLF}`;
+        if (event.retry != null) out += `retry: ${event.retry}${CRLF}`;
+        const data = typeof event.data === "object" ? JSON.stringify(event.data) : String(event.data ?? "");
+        if (data) {
+          for (const line of data.split("\n")) {
+            out += `data: ${line}${CRLF}`;
+          }
+        }
+        out += CRLF;
+        writer.write(out);
+      },
+      comment(data: string) {
+        writer.write(`: ${data}${CRLF}`);
+      },
+      close() {
+        writer.end();
+      },
+    };
+  }
+
   // HTTP handler - extract from req synchronously (uWS invalidates req after return)
-  uwsApp = uwsApp.any("/*", (res: UwsRes, req: UwsReq) => {
-    const url = req.getUrl() || "/";
-    const qIdx = url.indexOf("?");
-    const pathOnly = qIdx === -1 ? url : url.slice(0, qIdx);
-    const search = qIdx === -1 ? "" : url.slice(qIdx);
+  uwsApp = uwsApp.any("/*", (res: UwsHttpResponse, req: UwsHttpRequest) => {
+    const pathOnly = req.getUrl() || "/";
+    const rawQuery = (req as unknown as { getQuery(): string }).getQuery() || "";
+    const search = rawQuery ? "?" + rawQuery : "";
     const method = (req.getMethod() || "GET").toUpperCase();
     const contentType = req.getHeader("content-type") ?? "";
     const contentLength = req.getHeader("content-length");
-
-    res.onAborted(() => {});
 
     if (method === "OPTIONS") {
       if (middlewares.length === 0) {
@@ -264,12 +293,11 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
       }
       const reqCtx = createRequestContextFromUws(req, pathOnly, {}, search, method);
       const resCtx = createResponseContextFromUws(res);
+      res.onAborted(() => resCtx._abort());
       const final = () => {
-        if (!(resCtx.raw as { headersSent?: boolean }).headersSent) {
-          res.cork(() => {
-            res.writeStatus("204 No Content");
-            res.end();
-          });
+        if (!resCtx.raw.headersSent) {
+          resCtx.status(204);
+          resCtx.end();
         }
       };
       runMiddleware(middlewares, reqCtx, resCtx, final);
@@ -291,12 +319,15 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
     if (route.kind === "sse") {
       const reqCtx = createRequestContextFromUws(req, pathOnly, params, search, method);
       const resCtx = createResponseContextFromUws(res);
-      res.writeStatus("200 OK");
-      res.writeHeader("Content-Type", "text/event-stream");
-      res.writeHeader("Cache-Control", "no-cache");
-      res.writeHeader("Connection", "keep-alive");
-      const stream = createSseStreamForUws(res);
+      res.onAborted(() => resCtx._abort());
       const final = () => {
+        // If a middleware already responded (auth 401, rate limit 429, ...), honour it.
+        if (resCtx.raw.headersSent) return;
+        resCtx.setHeader("Content-Type", "text/event-stream");
+        resCtx.setHeader("Cache-Control", "no-cache");
+        resCtx.setHeader("Connection", "keep-alive");
+        resCtx.setHeader("X-Accel-Buffering", "no");
+        const stream = createSseStreamForUws(resCtx);
         Promise.resolve(route.streamFactory(stream, reqCtx)).catch(() => {});
       };
       runMiddleware(middlewares, reqCtx, resCtx, final);
@@ -306,21 +337,23 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
     if (route.kind === "http") {
       const reqCtx = createRequestContextFromUws(req, pathOnly, params, search, method);
       const resCtx = createResponseContextFromUws(res);
+      res.onAborted(() => resCtx._abort());
       const handler = route.handler;
       const streamBody = route.streamBody === true;
       const bodySchema = route.bodySchema;
       const querySchema = route.querySchema;
 
       const runHandler = async (bodyBuf?: Buffer) => {
+        if (resCtx.raw.headersSent) return;
         if (bodyBuf !== undefined && !streamBody) {
           reqCtx.body = contentType.includes("multipart/form-data") ? bodyBuf : parseBody(bodyBuf, contentType);
         }
         const final = async () => {
-          if ((resCtx.raw as { headersSent?: boolean }).headersSent) return;
+          if (resCtx.raw.headersSent) return;
           try {
             if (querySchema) {
               try {
-                querySchema.parse(reqCtx.query);
+                reqCtx.query = querySchema.parse(reqCtx.query) as typeof reqCtx.query;
               } catch (e) {
                 const err = e as Error & { issues?: unknown[] };
                 resCtx.status(400);
@@ -345,9 +378,9 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
               }
             }
             await handler(reqCtx, resCtx);
-            if (!(resCtx.raw as { headersSent?: boolean }).headersSent) resCtx.end();
+            if (!resCtx.raw.headersSent) resCtx.end();
           } catch (err) {
-            if (!(resCtx.raw as { headersSent?: boolean }).headersSent) resCtx.error(err);
+            if (!resCtx.raw.headersSent) resCtx.error(err);
           }
         };
         await runMiddleware(middlewares, reqCtx, resCtx, final);
@@ -370,7 +403,8 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
         return;
       }
 
-      const noBody = method === "GET" || method === "HEAD" || method === "OPTIONS" || !contentLength || contentLength === "0";
+      const noBody =
+        method === "GET" || method === "HEAD" || method === "OPTIONS" || !contentLength || contentLength === "0";
       if (noBody) {
         runHandler();
         return;
@@ -388,29 +422,5 @@ export function createUwsServer(options: UwsServerOptions): UwsApp {
     }
   });
 
-  return uwsApp as UwsApp;
-}
-
-function createSseStreamForUws(res: { write: (c: string | Uint8Array) => boolean; end: (c?: string | Uint8Array) => unknown }): import("../types.js").SseStream {
-  const CRLF = "\r\n";
-  return {
-    send(event: import("../types.js").SseEvent) {
-      if (event.type) res.write(`event: ${event.type}${CRLF}`);
-      if (event.id != null) res.write(`id: ${String(event.id)}${CRLF}`);
-      if (event.retry != null) res.write(`retry: ${event.retry}${CRLF}`);
-      const data = typeof event.data === "object" ? JSON.stringify(event.data) : String(event.data ?? "");
-      if (data) {
-        for (const line of data.split("\n")) {
-          res.write(`data: ${line}${CRLF}`);
-        }
-      }
-      res.write(CRLF);
-    },
-    comment(data: string) {
-      res.write(`: ${data}${CRLF}`);
-    },
-    close() {
-      res.end();
-    },
-  };
+  return uwsApp as unknown as UwsApp;
 }

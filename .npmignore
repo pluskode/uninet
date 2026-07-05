@@ -1,0 +1,28 @@
+# Exclude source code files (dist/ holds compiles)
+src/
+!src/uws-core/
+
+# Exclude config files
+tsconfig.json
+tsup.config.ts
+.gitignore
+.npmignore
+.github/
+.git/
+
+# Exclude local build artifacts
+*.tgz
+dist/*.tsbuildinfo
+
+# Exclude tests and benchmarks
+test/
+examples/
+scripts/
+autocannon.json
+
+# Exclude documentation files not needed on npm
+load_test_report.md
+complex_api_report.md
+complex_api_stats_report.md
+framework_optimization_results.md
+unified_framework_comparison.md

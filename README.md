@@ -37,10 +37,15 @@ npm install uninet
 
 Optional dependencies:
 
-- **WebSocket server** (`ws: true`): `npm install ws`
-- **Body validator with Zod**: `npm install zod`
+- **WebSocket server** (`ws: true`): `npm install ws` (lazy-loaded on demand)
+- **Zod validation**: `npm install zod` (for route-level query/body schema validations)
 
-**Engine:** Default is **uWS** for higher throughput. Use `createServer({ engine: "node" })` to use Node's built-in HTTP server (e.g. for compatibility or testing).
+### Server Engines
+
+`uninet` supports two high-performance execution engines, customizable via configuration:
+
+1. **`uws`** (Default): Powered by bundled native **µWebSockets.js** binaries (`src/uws-core` supporting Windows, macOS, Linux on Node 20/22/24/25). Highly optimized for maximum request throughput and low memory footprint.
+2. **`node`**: Uses native Node.js `http` and `ws` servers. Excellent for serverless, containerized, or environments with restricted binary executions.
 
 ## API
 
@@ -52,6 +57,7 @@ import { createServer, bodyParser, cookieParser, cors } from "uninet";
 const app = createServer({
   port: 3000,
   host: "0.0.0.0",
+  engine: "uws",          // "uws" (default) or "node"
   ws: true,
   sse: true,
   timeout: 30_000,
@@ -114,10 +120,31 @@ await app.listen();
 
 Linear execution; call `next()` to continue.
 
-### Body validator (Zod-style)
+### Body & Query validator (Zod-style)
 
-Validate `req.body` with any schema that has `.parse(data)`. Works with **Zod** (optional: `npm i zod`).
+Validate `req.body` and `req.query` with Zod (or any schema having a `.parse(data)` method).
 
+#### Option A: Route Options Schema Validation (Recommended)
+You can declare schemas directly inside the route options. `uninet` automatically parses, validates, and coerces data types (e.g., converting string query limits to numbers) and assigns them back to the request context:
+
+```ts
+import { createServer } from "uninet";
+import { z } from "zod";
+
+const querySchema = z.object({
+  category: z.string().optional(),
+  limit: z.preprocess((val) => parseInt(val || "5", 10), z.number().int().positive().default(5)).optional(),
+});
+
+const app = createServer({ port: 3000 });
+
+app.get("/api/items", (req, res) => {
+  const limit = req.query.limit; // coerced to a number automatically
+  res.json({ limit });
+}, { query: querySchema });
+```
+
+#### Option B: Inline Body Validator Middleware
 ```ts
 import { createServer, bodyParser, bodyValidator } from "uninet";
 import { z } from "zod";
@@ -134,7 +161,13 @@ app.post("/users", (req, res) => {
 });
 ```
 
-On validation failure: `400` with `{ message: "Validation failed", errors: [...] }` (Zod `issues` when available).
+On validation failure, `uninet` returns a `400 Bad Request` HTTP status code containing:
+```json
+{
+  "message": "Validation failed",
+  "errors": [...]
+}
+```
 
 ### Middleware order (recommended)
 
@@ -334,12 +367,12 @@ All public types are exported from `uninet`: `RequestContext`, `ResponseContext`
 
 ## Performance notes
 
-- Trie-based router: O(path segments), no regex.
-- Body read once per request; parsed as JSON or text.
-- Middleware runs in a single linear chain; no recursion.
-- SSE uses raw `ServerResponse.write`; no extra buffering.
-- Optional `ws` is lazy-loaded when the first upgrade is handled.
-- **Hot paths:** Use `res.sendPrepared(Buffer.from('{"ok":1}', "utf8"))` for static/semi-static JSON to skip `JSON.stringify`.
+- **Trie-Based Router with O(1) Cache**: Uses O(path segments) matching. Static paths bypass Trie search and segment calculations after matching once, utilizing a fast O(1) map-based lookup cache.
+- **Class-Based Contexts**: In Node HTTP mode, `RequestContext` and `ResponseContext` are implemented via optimized V8 classes rather than closure-generating object literals. This significantly reduces Garbage Collection (GC) pressure and overhead.
+- **Lazy-Loaded WebSockets**: The `ws` dependency is lazy-loaded only when the first WebSocket upgrade is handled, keeping startup times minimal.
+- **Single-Chain Middlewares**: Middleware runs sequentially in a linear array; no nested recursion hooks are allocated.
+- **SSE Native Pipelines**: SSE uses raw streaming writers bypassing buffering layers for maximum event throughput.
+- **Hot paths:** Use `res.sendPrepared(Buffer.from('{"ok":1}', "utf8"))` for static/semi-static JSON to skip `JSON.stringify` and avoid extra allocations.
 
 ## Author
 

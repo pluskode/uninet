@@ -1,6 +1,11 @@
 /**
  * Bridge uWS HttpRequest/HttpResponse to uninet RequestContext/ResponseContext.
  * Under the hood only — same API for users.
+ *
+ * Headers are buffered and flushed in the correct uWS order
+ * (writeStatus -> writeHeader -> end) inside res.cork(). This preserves
+ * res.status() codes set by handlers even when middleware calls setHeader
+ * first (uWS would otherwise auto-write "200 OK" on the first writeHeader).
  */
 
 import * as path from "node:path";
@@ -20,7 +25,9 @@ function parseQuery(search: string): QueryRecord {
     const i = part.indexOf(EQ);
     if (i === -1) {
       const k = decodeURIComponent(part.replace(/\+/g, " "));
-      out[k] = out[k] === undefined ? "" : (Array.isArray(out[k]) ? out[k] : [out[k] as string, ""]);
+      if (out[k] === undefined) out[k] = "";
+      else if (Array.isArray(out[k])) (out[k] as string[]).push("");
+      else out[k] = [out[k] as string, ""];
     } else {
       const k = decodeURIComponent(part.slice(0, i).replace(/\+/g, " "));
       const v = decodeURIComponent(part.slice(i + 1).replace(/\+/g, " "));
@@ -69,11 +76,14 @@ export interface UwsHttpResponse {
   writeHeader(key: string, value: string): UwsHttpResponse;
   write(chunk: string | ArrayBuffer | Uint8Array): boolean;
   end(body?: string | ArrayBuffer | Uint8Array, closeConnection?: boolean): UwsHttpResponse;
+  endWithoutBody(reportedContentLength?: number, closeConnection?: boolean): UwsHttpResponse;
+  tryEnd(fullBodyOrChunk: string | ArrayBuffer | Uint8Array, totalSize: number): [boolean, boolean];
   onData(handler: (chunk: ArrayBuffer, isLast: boolean) => void): UwsHttpResponse;
   onAborted(handler: () => void): UwsHttpResponse;
-  cork(cb: () => void): void;
+  onWritable(handler: (offset: number) => boolean): UwsHttpResponse;
+  cork(cb: () => void): UwsHttpResponse;
   getWriteOffset(): number;
-  onWritable?(handler: (offset: number) => boolean): UwsHttpResponse;
+  close(): UwsHttpResponse;
 }
 
 /** Request context for uWS: snap all request data synchronously (uWS invalidates req after await). */
@@ -107,170 +117,302 @@ export function createRequestContextFromUws(
   };
 }
 
-export function createResponseContextFromUws(res: UwsHttpResponse): ResponseContext {
+const STATUS_TEXT: Record<number, string> = {
+  200: "OK",
+  201: "Created",
+  202: "Accepted",
+  204: "No Content",
+  301: "Moved Permanently",
+  302: "Found",
+  304: "Not Modified",
+  400: "Bad Request",
+  401: "Unauthorized",
+  403: "Forbidden",
+  404: "Not Found",
+  405: "Method Not Allowed",
+  408: "Request Timeout",
+  409: "Conflict",
+  413: "Payload Too Large",
+  415: "Unsupported Media Type",
+  422: "Unprocessable Entity",
+  429: "Too Many Requests",
+  500: "Internal Server Error",
+  502: "Bad Gateway",
+  503: "Service Unavailable",
+  504: "Gateway Timeout",
+};
+
+function statusLine(code: number): string {
+  const text = STATUS_TEXT[code];
+  if (text) return `${code} ${text}`;
+  return `${code} OK`;
+}
+
+function toBuffer(chunk: unknown): Buffer {
+  if (typeof chunk === "string") return Buffer.from(chunk, "utf8");
+  if (Buffer.isBuffer(chunk)) return chunk;
+  if (chunk instanceof ArrayBuffer) return Buffer.from(chunk);
+  if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk as Uint8Array);
+  return Buffer.alloc(0);
+}
+
+export type UwsResponseContext = ResponseContext & {
+  _abort: () => void;
+  onBeforeEnd?: (body: Buffer) => Buffer;
+};
+
+export function createResponseContextFromUws(res: UwsHttpResponse): UwsResponseContext {
   let statusCode = 200;
-  let headersSent = false;
-  const finishCallbacks: (() => void)[] = [];
+  let headersFlushed = false;
+  let ended = false;
+  let aborted = false;
+  let onBeforeEnd: ((body: Buffer) => Buffer) | undefined;
+  const headers = new Map<string, string[]>();
+  const finishCallbacks: Array<() => void> = [];
+
   function emitFinish() {
-    finishCallbacks.forEach((f) => f());
+    for (const f of finishCallbacks) {
+      try {
+        f();
+      } catch {
+        /* ignore listener errors */
+      }
+    }
   }
+
+  function setHeaderImpl(name: string, value: string | number | readonly string[]): void {
+    if (ended || aborted) return;
+    const lower = name.toLowerCase();
+    const v = Array.isArray(value) ? value.map(String) : [String(value)];
+    headers.set(lower, v);
+  }
+
+  function getHeaderImpl(name: string): string | string[] | undefined {
+    const vals = headers.get(name.toLowerCase());
+    if (!vals || vals.length === 0) return undefined;
+    return vals.length > 1 ? vals : vals[0];
+  }
+
+  function flushHeaders(): void {
+    if (headersFlushed || aborted) return;
+    headersFlushed = true;
+    res.writeStatus(statusLine(statusCode));
+    for (const [name, vals] of headers) {
+      for (const v of vals) res.writeHeader(name, v);
+    }
+  }
+
+  function respondNoBody(): void {
+    if (aborted || ended) return;
+    ended = true;
+    res.cork(() => {
+      flushHeaders();
+      res.end();
+      emitFinish();
+    });
+  }
+
+  function respondBuf(buf: Buffer): void {
+    if (aborted || ended) return;
+    let body = buf;
+    if (onBeforeEnd) {
+      try {
+        body = onBeforeEnd(buf);
+      } catch {
+        body = buf;
+      }
+    }
+    ended = true;
+    res.cork(() => {
+      flushHeaders();
+      res.end(body);
+      emitFinish();
+    });
+  }
+
+  function rawWrite(buf: Buffer): boolean {
+    if (aborted || ended) return false;
+    let ok = false;
+    res.cork(() => {
+      flushHeaders();
+      ok = res.write(buf);
+    });
+    return ok && !aborted;
+  }
+
   const raw = {
     get headersSent() {
-      return headersSent;
+      return headersFlushed || ended;
     },
     get statusCode() {
       return statusCode;
     },
+    set statusCode(code: number) {
+      statusCode = code;
+    },
+    writable: true,
+    setHeader(name: string, value: string | number | readonly string[]) {
+      setHeaderImpl(name, value);
+      return raw;
+    },
+    getHeader(name: string): string | string[] | undefined {
+      return getHeaderImpl(name);
+    },
+    removeHeader(name: string) {
+      headers.delete(name.toLowerCase());
+      return raw;
+    },
+    write(chunk: unknown): boolean {
+      if (aborted || ended) return false;
+      return rawWrite(toBuffer(chunk));
+    },
+    end(chunk?: unknown) {
+      if (aborted || ended) return raw;
+      if (chunk !== undefined && chunk !== null && chunk !== "") {
+        respondBuf(toBuffer(chunk));
+      } else {
+        respondNoBody();
+      }
+      return raw;
+    },
     on(ev: string, fn: () => void) {
-      if (ev === "finish") finishCallbacks.push(fn);
+      if (ev === "finish" || ev === "close") finishCallbacks.push(fn);
+      return raw;
+    },
+    once(ev: string, fn: () => void) {
+      if (ev === "finish" || ev === "close") {
+        const wrapped = () => {
+          finishCallbacks.splice(finishCallbacks.indexOf(wrapped), 1);
+          try {
+            fn();
+          } catch {
+            /* ignore */
+          }
+        };
+        finishCallbacks.push(wrapped);
+      }
+      return raw;
+    },
+    emit() {
+      return false;
+    },
+    removeListener(_ev: string, _fn: () => void) {
       return raw;
     },
   };
 
-  const resCtx: ResponseContext = {
+  const resCtx = {
     raw: raw as unknown as import("node:http").ServerResponse,
     status(code: number) {
       statusCode = code;
       return resCtx;
     },
     setHeader(name: string, value: string | number | readonly string[]) {
-      const v = Array.isArray(value) ? value.join(", ") : String(value);
-      res.writeHeader(name, v);
+      setHeaderImpl(name, value);
       return resCtx;
     },
     json(data: unknown) {
-      if (headersSent) return;
-      headersSent = true;
-      res.cork(() => {
-        res.writeStatus(statusLine(statusCode));
-        res.writeHeader("Content-Type", "application/json; charset=utf-8");
-        res.end(JSON.stringify(data));
-        emitFinish();
-      });
+      if (aborted || ended) return;
+      setHeaderImpl("Content-Type", "application/json; charset=utf-8");
+      respondBuf(Buffer.from(JSON.stringify(data), "utf8"));
     },
     sendPrepared(body: Buffer | string, contentType = "application/json; charset=utf-8") {
-      if (headersSent) return;
-      headersSent = true;
+      if (aborted || ended) return;
+      setHeaderImpl("Content-Type", contentType);
       const buf = typeof body === "string" ? Buffer.from(body, "utf8") : body;
-      res.cork(() => {
-        res.writeStatus(statusLine(statusCode));
-        res.writeHeader("Content-Type", contentType);
-        res.end(buf);
-        emitFinish();
-      });
+      respondBuf(buf);
     },
     text(data: string) {
-      if (headersSent) return;
-      headersSent = true;
-      res.cork(() => {
-        res.writeStatus(statusLine(statusCode));
-        res.writeHeader("Content-Type", "text/plain; charset=utf-8");
-        res.end(data);
-        emitFinish();
-      });
+      if (aborted || ended) return;
+      setHeaderImpl("Content-Type", "text/plain; charset=utf-8");
+      respondBuf(Buffer.from(data, "utf8"));
     },
     redirect(url: string, code = 302) {
-      if (headersSent) return resCtx;
-      headersSent = true;
-      res.cork(() => {
-        res.writeStatus(statusLine(code));
-        res.writeHeader("Location", url);
-        res.end();
-        emitFinish();
-      });
+      if (aborted || ended) return resCtx;
+      statusCode = code;
+      setHeaderImpl("Location", url);
+      respondNoBody();
       return resCtx;
     },
     error(err: unknown) {
+      if (aborted || ended) return;
       const payload = formatError(err);
-      if (headersSent) return;
-      headersSent = true;
-      res.cork(() => {
-        res.writeStatus(statusLine(payload.statusCode));
-        res.writeHeader("Content-Type", "application/json; charset=utf-8");
-        res.end(JSON.stringify(payload));
-        emitFinish();
-      });
+      statusCode = payload.statusCode;
+      setHeaderImpl("Content-Type", "application/json; charset=utf-8");
+      respondBuf(Buffer.from(JSON.stringify(payload), "utf8"));
     },
     end() {
-      if (headersSent) return;
-      headersSent = true;
-      res.cork(() => {
-        res.writeStatus(statusLine(statusCode));
-        res.end();
-        emitFinish();
-      });
+      respondNoBody();
     },
     async stream(iterable: AsyncIterable<string | Buffer>) {
-      if (headersSent) return;
-      res.writeStatus(statusLine(statusCode));
-      res.writeHeader("Transfer-Encoding", "chunked");
-      res.writeHeader("Content-Type", "text/plain; charset=utf-8");
-      headersSent = true;
-      for await (const chunk of iterable) {
-        const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-        res.write(buf);
-      }
-      res.end();
-      emitFinish();
-    },
-    etag(hash: string) {
-      res.writeHeader("ETag", hash.startsWith('"') ? hash : `"${hash}"`);
-      return resCtx;
-    },
-    async download(filePath: string, filename?: string) {
-      if (headersSent) return;
+      if (aborted || ended) return;
+      setHeaderImpl("Transfer-Encoding", "chunked");
       try {
-        const name = filename ?? path.basename(filePath);
-        const safe = name.replace(/[^\w.-]/g, "_");
-        const stream = fs.createReadStream(filePath);
-        const chunks: Buffer[] = [];
-        for await (const c of stream) chunks.push(c as Buffer);
-        const body = Buffer.concat(chunks);
-        headersSent = true;
+        for await (const chunk of iterable) {
+          if (aborted) return;
+          const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+          const ok = rawWrite(buf);
+          if (!ok && !aborted) {
+            await new Promise<void>((resolve) => {
+              res.onWritable(() => {
+                resolve();
+                return true;
+              });
+            });
+          }
+        }
+        if (aborted) return;
+        ended = true;
         res.cork(() => {
-          res.writeStatus("200 OK");
-          res.writeHeader("Content-Disposition", `attachment; filename="${safe}"`);
-          res.end(body);
+          flushHeaders();
+          res.end();
           emitFinish();
         });
       } catch {
-        if (!headersSent) {
-          headersSent = true;
-          res.cork(() => {
-            res.writeStatus("404 Not Found");
-            res.writeHeader("Content-Type", "application/json");
-            res.end(Buffer.from('{"message":"Not Found","statusCode":404}', "utf8"));
-            emitFinish();
-          });
+        if (!aborted && !ended) {
+          ended = true;
+          try {
+            res.close();
+          } catch {
+            /* ignore */
+          }
+          emitFinish();
         }
       }
     },
-  };
+    etag(hash: string) {
+      setHeaderImpl("ETag", hash.startsWith('"') ? hash : `"${hash}"`);
+      return resCtx;
+    },
+    async download(filePath: string, filename?: string) {
+      if (aborted || ended) return;
+      try {
+        const name = filename ?? path.basename(filePath);
+        const safe = name.replace(/[^\w.-]/g, "_");
+        const body = await fs.promises.readFile(filePath);
+        if (aborted || ended) return;
+        setHeaderImpl("Content-Disposition", `attachment; filename="${safe}"`);
+        respondBuf(body);
+      } catch {
+        if (!aborted && !ended) {
+          statusCode = 404;
+          setHeaderImpl("Content-Type", "application/json");
+          respondBuf(Buffer.from('{"message":"Not Found","statusCode":404}', "utf8"));
+        }
+      }
+    },
+    _abort() {
+      aborted = true;
+    },
+    get onBeforeEnd() {
+      return onBeforeEnd;
+    },
+    set onBeforeEnd(fn: ((body: Buffer) => Buffer) | undefined) {
+      onBeforeEnd = fn;
+    },
+  } as UwsResponseContext;
+
   return resCtx;
-}
-
-const STATUS_TEXT: Record<number, string> = {
-  200: "OK",
-  201: "Created",
-  204: "No Content",
-  400: "Bad Request",
-  401: "Unauthorized",
-  403: "Forbidden",
-  404: "Not Found",
-  408: "Request Timeout",
-  413: "Payload Too Large",
-  500: "Internal Server Error",
-};
-
-const STATUS_LINE_200 = "200 OK";
-const STATUS_LINE_201 = "201 Created";
-const STATUS_LINE_204 = "204 No Content";
-
-function statusLine(code: number): string {
-  if (code === 200) return STATUS_LINE_200;
-  if (code === 201) return STATUS_LINE_201;
-  if (code === 204) return STATUS_LINE_204;
-  return `${code} ${STATUS_TEXT[code] ?? "OK"}`;
 }
 
 export { parseBody };
